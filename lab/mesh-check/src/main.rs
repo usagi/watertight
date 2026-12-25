@@ -57,8 +57,9 @@ fn main() {
 				save("repaired", r.mesh.mesh());
 				let c = r.changes;
 				format!(
-					"ok ({time:.0} ms) volume {:.6e}, removed {}, divided {}, flipped {}, holes {}, added {}",
+					"ok ({time:.0} ms) volume {:.6e}, euler {}, removed {}, divided {}, flipped {}, holes {}, added {}",
 					r.mesh.report().volume,
+					r.mesh.report().euler_characteristic(),
 					c.removed_triangles,
 					c.divided_triangles,
 					c.flipped_triangles,
@@ -77,8 +78,9 @@ fn main() {
 			Ok(Ok(m)) => {
 				save("rebuilt", m.mesh());
 				format!(
-					"ok ({time:.0} ms) volume {:.6e}, {} triangles",
+					"ok ({time:.0} ms) volume {:.6e}, euler {}, {} triangles",
 					m.report().volume,
+					m.report().euler_characteristic(),
 					m.report().triangles
 				)
 			}
