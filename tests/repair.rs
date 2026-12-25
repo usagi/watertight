@@ -339,6 +339,105 @@ fn any_garbage_gives_a_sound_mesh_or_nothing() {
 	assert!(rebuilt > 40, "{rebuilt}");
 }
 
+/// Unit cubes at whole positions, without the sides that two of them share.
+fn cubes(at: &[[i32; 3]]) -> Mesh {
+	let mut mesh = Mesh::default();
+	for &cube in at {
+		for axis in 0..3 {
+			for side in 0..2 {
+				let mut beyond = cube;
+				beyond[axis] += 2 * side - 1;
+				if at.contains(&beyond) {
+					continue;
+				}
+				let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+				let first = mesh.positions.len() as u32;
+				for (i, j) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+					let mut p = cube;
+					p[axis] += side;
+					p[u] += i;
+					p[v] += j;
+					let [x, y, z] = p.map(f64::from);
+					mesh.positions.push(Vec3::new(x, y, z));
+				}
+				let quad = if side == 1 { [0, 1, 2, 3] } else { [0, 3, 2, 1] };
+				let [a, b, c, d] = quad.map(|i| first + i);
+				mesh.triangles.extend([[a, b, c], [a, c, d]]);
+			}
+		}
+	}
+	mesh
+}
+
+#[test]
+fn solids_that_touch_along_edges_are_separated() {
+	// Two cubes with a common edge, and two that are also connected at both of its ends.
+	let apart = [[0, 0, 1], [1, 1, 1]];
+	let mut connected = apart.to_vec();
+	for z in [0, 2] {
+		connected.extend([[0, 0, z], [1, 0, z], [0, 1, z], [1, 1, z]]);
+	}
+	for at in [apart.as_slice(), &connected] {
+		let mesh = cubes(at);
+		let options = RepairOptions::new(1e-9);
+		// They still touch, which only the strict check minds.
+		assert!(matches!(
+			repair(&mesh, &options),
+			Err(Error::Unrepaired(Unrepaired::SelfIntersection(_)))
+		));
+		let options = RepairOptions {
+			check_self_intersection: false,
+			..options
+		};
+		let repaired = repair(&mesh, &options).unwrap();
+		assert!(repaired.mesh.report().is_watertight());
+		assert!(repaired.changes.separated_edges > 0);
+		assert!((volume(repaired.mesh.mesh()) - at.len() as f64).abs() < 1e-12);
+	}
+}
+
+#[test]
+fn details_smaller_than_the_tolerance_survive_where_nothing_is_open() {
+	let mut mesh = cubes(&[[0, 0, 0]]);
+	let small = cubes(&[[0, 0, 0]]);
+	let first = mesh.positions.len() as u32;
+	mesh.positions
+		.extend(small.positions.iter().map(|&p| p * 1e-4 + Vec3::new(2.0, 0.0, 0.0)));
+	mesh.triangles.extend(small.triangles.iter().map(|t| t.map(|v| v + first)));
+	let repaired = repair(&mesh, &RepairOptions::new(1e-3)).unwrap();
+	assert_eq!(repaired.mesh.report().triangles, 24);
+	assert_eq!(repaired.changes.removed_triangles, 0);
+}
+
+#[test]
+fn shallow_overlaps_are_merged() {
+	let mut mesh = cubes(&[[0, 0, 0]]);
+	let other = cubes(&[[0, 0, 0]]);
+	let first = mesh.positions.len() as u32;
+	mesh.positions
+		.extend(other.positions.iter().map(|&p| p + Vec3::new(1.0 - 1e-5, 0.0, 0.0)));
+	mesh.triangles.extend(other.triangles.iter().map(|t| t.map(|v| v + first)));
+	let repaired = repair(&mesh, &RepairOptions::new(1e-3)).unwrap();
+	assert_sound("cubes", &repaired.mesh);
+	assert!((volume(repaired.mesh.mesh()) - 2.0).abs() < 1e-4);
+}
+
+#[test]
+fn rebuilding_does_not_depend_on_the_orientation() {
+	let mut random = Random(12);
+	for (name, mesh) in meshes(0.05) {
+		let options = RemeshOptions::new(0.1);
+		let expected = remesh(&mesh, &options).unwrap().report().volume;
+		let mut broken = unshared(&mesh);
+		for t in broken.triangles.iter_mut().filter(|_| random.next() < 0.4) {
+			t.swap(1, 2);
+		}
+		let rebuilt = remesh(&broken, &options).unwrap();
+		assert_sound(name, &rebuilt);
+		assert!((rebuilt.report().volume / expected - 1.0).abs() < 1e-6, "{name}");
+	}
+}
+
 #[test]
 fn unusable_sizes_are_refused() {
 	let mesh = meshes(0.1).remove(0).1;

@@ -40,7 +40,7 @@ println!("{:?}", fixed.changes); // everything that was changed
 let rebuilt = watertight::remesh(&mesh, &watertight::RemeshOptions::new(0.05))?;
 ```
 
-The triangles should mostly agree about which side is the outside. `repair` turns those that differ from their neighbours; for `remesh`, patches that face the wrong way count as holes.
+Triangles that share edges are made to agree about which side is the outside. For `remesh`, separate patches that face the wrong way count as holes.
 
 Repairs are never silent: `repair` returns a list of its changes, and an unchanged mesh keeps its exact values.
 

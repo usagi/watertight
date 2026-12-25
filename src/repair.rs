@@ -15,8 +15,9 @@ type Triangle = [u32; 3];
 /// Settings for [`repair`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RepairOptions {
-	/// Vertices closer together than this are merged, and gaps narrower than this are
-	/// closed. Zero merges only vertices at the very same position.
+	/// Vertices at open edges are merged if they are closer together than this, and
+	/// gaps narrower than this are closed. What is closed already is only merged like
+	/// that if there is no result otherwise. Zero merges only vertices at the very same position.
 	pub tolerance: f64,
 	/// Holes with more edges than this are not filled but reported as an error.
 	pub max_hole_edges: usize,
@@ -46,6 +47,9 @@ pub struct Changes {
 	pub removed_triangles: usize,
 	/// Triangles divided because a vertex of a neighbour lay on their edge.
 	pub divided_triangles: usize,
+	/// Edges of more than two triangles that were divided up between the solids that
+	/// meet there. These still touch, which the check for self-intersection refuses.
+	pub separated_edges: usize,
 	/// Triangles turned around.
 	pub flipped_triangles: usize,
 	/// Holes filled.
@@ -80,25 +84,46 @@ pub fn repair(mesh: &Mesh, options: &RepairOptions) -> Result<Repaired, Error> {
 		return Err(Error::InvalidOptions("the tolerance must be non-negative and finite"));
 	}
 	mesh.validate()?;
-	let mut work = Work {
-		positions: mesh.positions.iter().map(|p| p.canonical()).collect(),
-		triangles: mesh.triangles.clone(),
-		changes: Changes::default(),
-	};
-	work.merge_vertices(options.tolerance);
+	// Merging where the surface is closed already may destroy small details, but it also
+	// removes tiny folds. So this comes second, if the smaller change was not enough.
+	attempt(mesh, options, false).or_else(|first| attempt(mesh, options, true).map_err(|_| first))
+}
+
+/// Repairs a mesh and uses the tolerance at open edges only, or else `everywhere`.
+fn attempt(mesh: &Mesh, options: &RepairOptions, everywhere: bool) -> Result<Repaired, Error> {
+	let mut work = Work::new(mesh);
+	work.merge_vertices(0.0, true);
+	work.remove_doubled();
+	work.merge_vertices(options.tolerance, everywhere);
 	for _ in 0..MAX_ROUNDS {
 		let before = work.changes;
-		work.remove_flat(options.tolerance);
+		work.remove_flat(options.tolerance, everywhere);
 		work.remove_doubled();
 		work.divide_at_vertices(options.tolerance);
 		if work.changes == before {
 			break;
 		}
 	}
-	work.orient()?;
+	work.orient(true)?;
+	work.separate()?;
+	// Parts that were separated may be connected in other ways now.
+	work.orient(true)?;
 	work.fill_holes(options.max_hole_edges)?;
 	work.face_outwards();
 	work.finish(options)
+}
+
+/// The triangles with a common orientation, as far as they are connected.
+pub(crate) fn oriented(mesh: &Mesh) -> Mesh {
+	let mut work = Work::new(mesh);
+	work.merge_vertices(0.0, true);
+	work.remove_doubled();
+	// Without the strict check this cannot fail; what remains is for the winding number.
+	let _ = work.orient(false);
+	Mesh {
+		positions: work.positions,
+		triangles: work.triangles,
+	}
 }
 
 struct Work {
@@ -130,6 +155,14 @@ fn simple_cycles(rim: &[u32]) -> Vec<Vec<u32>> {
 }
 
 impl Work {
+	fn new(mesh: &Mesh) -> Self {
+		Self {
+			positions: mesh.positions.iter().map(|p| p.canonical()).collect(),
+			triangles: mesh.triangles.clone(),
+			changes: Changes::default(),
+		}
+	}
+
 	fn at(&self, v: u32) -> Vec3 {
 		self.positions[v as usize]
 	}
@@ -146,13 +179,17 @@ impl Work {
 	}
 
 	/// Merges close vertices. The one with the lowest number stays.
-	fn merge_vertices(&mut self, tolerance: f64) {
-		let points = (0..self.positions.len() as u32)
-			.map(|v| (v, Bounds::of_points(&[self.at(v)])))
-			.collect();
+	/// Merges vertices that are close together, either all or those at open edges.
+	fn merge_vertices(&mut self, tolerance: f64, everywhere: bool) {
+		let vertices: Vec<u32> = if everywhere {
+			(0..self.positions.len() as u32).collect()
+		} else {
+			self.open_vertices().into_iter().collect()
+		};
+		let points = vertices.iter().map(|&v| (v, Bounds::of_points(&[self.at(v)]))).collect();
 		let tree = Tree::new(points);
 		let mut target: Vec<Option<u32>> = vec![None; self.positions.len()];
-		for v in 0..self.positions.len() as u32 {
+		for v in vertices {
 			if target[v as usize].is_some() {
 				continue;
 			}
@@ -171,6 +208,16 @@ impl Work {
 		self.keep(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]);
 	}
 
+	/// The ends of all edges that only one triangle has.
+	fn open_vertices(&self) -> BTreeSet<u32> {
+		let edges = self.edges();
+		edges
+			.iter()
+			.filter(|(_, t)| t.len() == 1)
+			.flat_map(|((a, b), _)| [*a, *b])
+			.collect()
+	}
+
 	fn keep(&mut self, mut wanted: impl FnMut(&Triangle) -> bool) {
 		let before = self.triangles.len();
 		self.triangles.retain(|t| wanted(t));
@@ -178,12 +225,16 @@ impl Work {
 	}
 
 	/// Removes triangles whose corners lie in a row. Their neighbours meet without
-	/// them once they are divided at the corner in the middle.
-	fn remove_flat(&mut self, tolerance: f64) {
+	/// them once they are divided at the corner in the middle. Unless
+	/// `everywhere`, the tolerance applies at open edges only.
+	fn remove_flat(&mut self, tolerance: f64, everywhere: bool) {
+		let edges = self.edges();
 		let positions = std::mem::take(&mut self.positions);
 		self.keep(|t| {
 			let p = t.map(|v| positions[v as usize]);
 			let normal = (p[1] - p[0]).cross(p[2] - p[0]);
+			let open = || directed(*t).into_iter().any(|e| edges[&undirected(e)].len() == 1);
+			let tolerance = if everywhere || open() { tolerance } else { 0.0 };
 			normal.dot(normal) > 0.0 && (0..3).all(|i| segment_distance(p[i], p[(i + 1) % 3], p[(i + 2) % 3]) > tolerance)
 		});
 		self.positions = positions;
@@ -224,7 +275,7 @@ impl Work {
 				.filter(|(_, t)| t.len() == 1)
 				.map(|(e, t)| (e, t[0]))
 				.collect();
-			let ends: BTreeSet<u32> = open.iter().flat_map(|((a, b), _)| [*a, *b]).collect();
+			let ends = self.open_vertices();
 			let tree = Tree::new(ends.iter().map(|&v| (v, Bounds::of_points(&[self.at(v)]))).collect());
 			let mut divided: BTreeSet<usize> = BTreeSet::new();
 			for ((a, b), t) in open {
@@ -265,12 +316,10 @@ impl Work {
 	}
 
 	/// Makes neighbours agree about the orientation. In every connected part, the
-	/// side that covers more area decides.
-	fn orient(&mut self) -> Result<(), Error> {
+	/// side that covers more area decides. Edges of more than two triangles do not
+	/// connect anything. Fails for surfaces with one side only, if `strict`.
+	fn orient(&mut self, strict: bool) -> Result<(), Error> {
 		let edges = self.edges();
-		if let Some((&(a, b), _)) = edges.iter().find(|(_, t)| t.len() > 2) {
-			return Err(Unrepaired::NonManifoldEdge([self.at(a), self.at(b)]).into());
-		}
 		let mut flipped: Vec<Option<bool>> = vec![None; self.triangles.len()];
 		for start in 0..self.triangles.len() {
 			if flipped[start].is_some() {
@@ -283,14 +332,15 @@ impl Work {
 				let t = part[next];
 				next += 1;
 				for e in directed(self.triangles[t]) {
-					for &n in edges[&undirected(e)].iter().filter(|&&n| n != t) {
+					let around = &edges[&undirected(e)];
+					for &n in around.iter().filter(|&&n| n != t && around.len() == 2) {
 						// Neighbours that agree run along the edge in opposite directions.
 						let same = directed(self.triangles[n]).contains(&e);
 						let wanted = flipped[t].map(|f| f != same);
 						if flipped[n].is_none() {
 							flipped[n] = wanted;
 							part.push(n);
-						} else if flipped[n] != wanted {
+						} else if strict && flipped[n] != wanted {
 							return Err(Unrepaired::OneSided.into());
 						}
 					}
@@ -312,6 +362,131 @@ impl Work {
 			self.changes.flipped_triangles += 1;
 		}
 		Ok(())
+	}
+
+	/// Where more than two triangles share an edge, several solids touch. Gives each of
+	/// them its own copy of the edge, so that every edge has two triangles at most.
+	fn separate(&mut self) -> Result<(), Error> {
+		for _ in 0..MAX_ROUNDS {
+			let edges = self.edges();
+			let mut pairs: BTreeMap<(u32, u32), Vec<[usize; 2]>> = BTreeMap::new();
+			for (&edge, around) in edges.iter().filter(|(_, t)| t.len() > 2) {
+				let found = self
+					.pair_up(edge, around)
+					.ok_or(Unrepaired::NonManifoldEdge([self.at(edge.0), self.at(edge.1)]))?;
+				pairs.insert(edge, found);
+			}
+			if pairs.is_empty() {
+				return Ok(());
+			}
+			self.changes.separated_edges += pairs.len();
+			if !self.copy_vertices(&edges, &pairs) {
+				self.copy_middles(&pairs);
+			}
+		}
+		let left = self.edges().into_iter().find(|(_, t)| t.len() > 2);
+		left.map_or(Ok(()), |((a, b), _)| {
+			Err(Unrepaired::NonManifoldEdge([self.at(a), self.at(b)]).into())
+		})
+	}
+
+	/// Finds the triangles around an edge that enclose the same solid between them.
+	fn pair_up(&self, (a, b): (u32, u32), around: &[usize]) -> Option<Vec<[usize; 2]>> {
+		let axis = self.at(b) - self.at(a);
+		let mut frame: Option<(Vec3, Vec3)> = None;
+		// By angle: whether the triangle faces towards growing angles, and its number.
+		let mut order: Vec<(f64, bool, usize)> = Vec::with_capacity(around.len());
+		for &t in around {
+			let c = self.triangles[t].into_iter().find(|&v| v != a && v != b)?;
+			let d = self.at(c) - self.at(a);
+			let out = d * axis.dot(axis) - axis * d.dot(axis);
+			let (x, y) = *frame.get_or_insert_with(|| (out, axis.cross(out) * (1.0 / axis.length())));
+			let angle = atan2(d.dot(y), d.dot(x));
+			order.push((angle, directed(self.triangles[t]).contains(&(a, b)), t));
+		}
+		order.sort_unstable_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)).then(p.2.cmp(&q.2)));
+		// The inside begins behind a triangle that faces backwards and ends at one that
+		// faces forwards. Going around twice also finds the pairs across the start.
+		let mut pairs = Vec::new();
+		let mut open: Vec<usize> = Vec::new();
+		let mut done: BTreeSet<usize> = BTreeSet::new();
+		for &(_, forwards, t) in order.iter().chain(&order) {
+			if done.contains(&t) || open.contains(&t) {
+				continue;
+			}
+			if !forwards {
+				open.push(t);
+			} else if let Some(s) = open.pop() {
+				done.extend([s, t]);
+				pairs.push([s, t]);
+			}
+		}
+		(done.len() == around.len()).then_some(pairs)
+	}
+
+	/// Copies vertices for triangles that are not connected around them any more.
+	/// Returns whether that was the case anywhere.
+	fn copy_vertices(&mut self, edges: &BTreeMap<(u32, u32), Vec<usize>>, pairs: &BTreeMap<(u32, u32), Vec<[usize; 2]>>) -> bool {
+		let affected: BTreeSet<u32> = pairs.keys().flat_map(|&(a, b)| [a, b]).collect();
+		let mut around: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+		for (i, t) in self.triangles.iter().enumerate() {
+			for &v in t.iter().filter(|v| affected.contains(v)) {
+				around.entry(v).or_default().push(i);
+			}
+		}
+		let mut copied = false;
+		let old = self.triangles.clone();
+		for (v, triangles) in around {
+			let mut left: BTreeSet<usize> = triangles.into_iter().collect();
+			let mut first = true;
+			while let Some(start) = left.pop_first() {
+				let mut fan = vec![start];
+				let mut next = 0;
+				while next < fan.len() {
+					let t = fan[next];
+					next += 1;
+					for e in directed(old[t]).map(undirected).into_iter().filter(|&(a, b)| a == v || b == v) {
+						let neighbours: Vec<usize> = match pairs.get(&e) {
+							Some(pairs) => pairs.iter().filter(|p| p.contains(&t)).flatten().copied().collect(),
+							None => edges[&e].clone(),
+						};
+						fan.extend(neighbours.into_iter().filter(|n| left.remove(n)));
+					}
+				}
+				if !first {
+					self.positions.push(self.at(v));
+					let copy = self.positions.len() as u32 - 1;
+					for t in fan {
+						self.triangles[t].iter_mut().filter(|w| **w == v).for_each(|w| *w = copy);
+					}
+					copied = true;
+				}
+				first = false;
+			}
+		}
+		copied
+	}
+
+	/// Solids that touch along an edge and are connected at both of its ends need
+	/// different vertices in between.
+	fn copy_middles(&mut self, pairs: &BTreeMap<(u32, u32), Vec<[usize; 2]>>) {
+		let mut divided: BTreeSet<usize> = BTreeSet::new();
+		for (&(a, b), pairs) in pairs {
+			for pair in pairs.iter().skip(1) {
+				if pair.iter().any(|t| divided.contains(t)) {
+					continue;
+				}
+				self.positions.push(((self.at(a) + self.at(b)) * 0.5).canonical());
+				let middle = self.positions.len() as u32 - 1;
+				for &t in pair {
+					let old = self.triangles[t];
+					self.triangles[t] = old.map(|v| if v == b { middle } else { v });
+					self.triangles.push(old.map(|v| if v == a { middle } else { v }));
+					divided.insert(t);
+				}
+			}
+		}
+		self.changes.divided_triangles += divided.len();
 	}
 
 	fn fill_holes(&mut self, max_edges: usize) -> Result<(), Error> {

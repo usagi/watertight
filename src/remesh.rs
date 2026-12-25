@@ -7,6 +7,7 @@
 //! no matter what the input looks like.
 
 use crate::math::Vec3;
+use crate::repair::oriented;
 use crate::winding::Field;
 use crate::{Error, Mesh, Unrepaired, WatertightMesh};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,9 +45,9 @@ impl RemeshOptions {
 /// Rebuilds a watertight surface around a set of triangles.
 ///
 /// The triangles may have holes, cross each other, overlap, or not be connected at
-/// all. Parts that overlap are united. They should agree about the outside, though:
-/// patches that face the wrong way count as holes. Surfaces that enclose nothing,
-/// such as single sheets, vanish.
+/// all. Parts that overlap are united. Triangles that share edges are made to agree
+/// about the outside; separate patches that face the wrong way count as holes.
+/// Surfaces that enclose nothing, such as single sheets, vanish.
 ///
 /// Every new vertex lies on the input where that is possible, but the old vertices
 /// are not kept. Use [`repair`](crate::repair) to keep the shape of a mesh that has
@@ -60,6 +61,8 @@ pub fn remesh(mesh: &Mesh, options: &RemeshOptions) -> Result<WatertightMesh, Er
 		return Err(Error::InvalidOptions("the cell size must be positive and finite"));
 	}
 	mesh.validate()?;
+	// Patches that face different ways would cancel each other out.
+	let mesh = &oriented(mesh);
 	let mut lattice = Lattice::new(mesh, options.cell)?;
 	let cells = lattice.crossed_cells(mesh)?;
 	let mut result = Mesh::default();
@@ -79,7 +82,7 @@ pub fn remesh(mesh: &Mesh, options: &RemeshOptions) -> Result<WatertightMesh, Er
 			}
 		}
 	}
-	if result.triangles.is_empty() {
+	if result.triangles.is_empty() || mesh.triangles.is_empty() {
 		return Err(Unrepaired::Empty.into());
 	}
 	let result = WatertightMesh::new(result, Vec::new())?;
