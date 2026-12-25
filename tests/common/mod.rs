@@ -278,6 +278,32 @@ pub fn placed_pocketed_cylinder(place: [Vec3; 4], radius: f64, inner: f64, heigh
 	(b.brep, volume)
 }
 
+/// Puts two solids into one B-rep. The second one is a cavity if it is inside out.
+pub fn join(mut a: Brep, b: &Brep, inside_out: bool) -> Brep {
+	let (vertices, edges) = (a.vertices.len(), a.edges.len());
+	a.vertices.extend(&b.vertices);
+	a.edges.extend(b.edges.iter().map(|e| Edge {
+		start: e.start + vertices,
+		end: e.end + vertices,
+		curve: e.curve.clone(),
+	}));
+	for face in &b.faces {
+		let mut face = face.clone();
+		for l in &mut face.loops {
+			for c in l.iter_mut() {
+				c.edge += edges;
+				c.reversed ^= inside_out;
+			}
+			if inside_out {
+				l.reverse();
+			}
+		}
+		face.reversed ^= inside_out;
+		a.faces.push(face);
+	}
+	a
+}
+
 /// An origin and three orthonormal axes.
 pub type Place = [Vec3; 4];
 pub const HOME: Place = [O, X, Y, Z];

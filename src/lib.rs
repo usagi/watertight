@@ -9,13 +9,15 @@
 //!
 //! A [`WatertightMesh`] is only ever constructed after its connectivity has been
 //! checked: every edge is used by exactly two triangles, in opposite directions.
-//! This is a statement about topology. Self-intersection is **not** checked yet.
+//! Unless [`Options::check_self_intersection`] is turned off, no two triangles touch
+//! outside their shared vertices and edges either. That test is exact.
 
 mod brep;
 mod curve;
 mod edge;
 mod error;
 mod face;
+mod intersect;
 mod math;
 mod mesh;
 mod planar;

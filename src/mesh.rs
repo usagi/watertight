@@ -1,3 +1,4 @@
+use crate::intersect::self_intersections;
 use crate::{Brep, Error, Vec3};
 use std::collections::BTreeMap;
 
@@ -115,6 +116,18 @@ impl Mesh {
 		report
 	}
 
+	/// Finds pairs of triangles that touch anywhere but in shared vertices or
+	/// edges, and stops after `limit` pairs. The result is exact and sorted.
+	///
+	/// Triangles without an area always touch a neighbour like this.
+	///
+	/// # Panics
+	/// Panics if a triangle refers to a missing vertex.
+	#[must_use]
+	pub fn self_intersections(&self, limit: usize) -> Vec<[u32; 2]> {
+		self_intersections(self, limit)
+	}
+
 	/// A 64-bit FNV-1a hash of all positions and indices, to compare runs bit by bit.
 	#[must_use]
 	pub fn fingerprint(&self) -> u64 {
@@ -147,7 +160,7 @@ fn is_single_fan(spokes: &[[u32; 2]]) -> bool {
 
 /// A mesh whose edges are all shared by exactly two consistently oriented triangles.
 ///
-/// This does not exclude self-intersections.
+/// Self-intersections are excluded too, unless the check was turned off in the options.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WatertightMesh {
 	mesh: Mesh,

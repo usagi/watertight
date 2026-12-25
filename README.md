@@ -20,12 +20,13 @@ assert!(mesh.report().is_watertight());
 ## What is guaranteed
 
 - **Closed topology:** every mesh edge is used by exactly two triangles, in opposite directions. Otherwise you get an error, never a partial or silently repaired mesh.
+- **No self-intersection:** no two triangles touch outside their shared vertices and edges. The test uses exact arithmetic. It is on by default and can be turned off with `Options::check_self_intersection`.
 - **Reproducible bits:** the same crate version, input and options give the same output on every supported platform. CI compares fingerprints. 32-bit x86 without SSE2 is not supported.
 
 ## What is not
 
-- **Self-intersection is not checked yet.** Closed topology does not rule it out.
-- Walls thinner than the tolerance can collapse. If both sides get the same triangles, the solid is refused; use a finer tolerance.
+- Walls and gaps thinner than the tolerance can collapse or cross. Such results are refused, not repaired; use a finer tolerance.
+- The self-intersection check is fast for compact triangles, but takes quadratic time for thousands of long, tilted slivers, as on a slender cylinder at an extreme tolerance.
 - Open shells, non-manifold solids and inconsistent input are refused, not repaired.
 
 ## Supported geometry

@@ -19,6 +19,9 @@ pub struct Options {
 	/// Largest accepted gap between vertices, curves and surfaces in the input.
 	/// It adds to the chord tolerance where the input is inexact.
 	pub input_tolerance: f64,
+	/// Whether to refuse results that cross or touch themselves. On by default;
+	/// turning it off saves time if the caller checks the mesh later or not at all.
+	pub check_self_intersection: bool,
 }
 
 impl Options {
@@ -30,6 +33,7 @@ impl Options {
 			chord_tolerance,
 			angular_tolerance: std::f64::consts::PI / 9.0,
 			input_tolerance: chord_tolerance * 1e-3,
+			check_self_intersection: true,
 		}
 	}
 
@@ -54,7 +58,7 @@ impl Options {
 ///
 /// # Errors
 /// Fails if the options or the B-rep are invalid, if a face cannot be
-/// triangulated, or if the result is not watertight. No partial or silently
+/// triangulated, or if the result is not watertight or intersects itself. No partial or silently
 /// repaired result is ever returned.
 pub fn tessellate(brep: &Brep, options: &Options) -> Result<WatertightMesh, Error> {
 	options.validate()?;
@@ -90,7 +94,7 @@ pub fn tessellate(brep: &Brep, options: &Options) -> Result<WatertightMesh, Erro
 			}
 		}
 		if refine.is_empty() {
-			return assemble(brep, &samples, &ids, &meshes);
+			return assemble(brep, options, &samples, &ids, &meshes);
 		}
 		for &edge in &refine {
 			levels[edge] += 1;
@@ -198,7 +202,7 @@ fn boundary(brep: &Brep, face: &Face, samples: &[Vec<Vec3>], ids: &SampleIds) ->
 	face.loops.iter().map(walk).collect()
 }
 
-fn assemble(brep: &Brep, samples: &[Vec<Vec3>], ids: &SampleIds, meshes: &[FaceMesh]) -> Result<WatertightMesh, Error> {
+fn assemble(brep: &Brep, options: &Options, samples: &[Vec<Vec3>], ids: &SampleIds, meshes: &[FaceMesh]) -> Result<WatertightMesh, Error> {
 	let mut positions: Vec<_> = brep.vertices.iter().map(|v| v.canonical()).collect();
 	positions.extend(samples.iter().flatten());
 	debug_assert_eq!(positions.len(), ids.end as usize);
@@ -222,5 +226,13 @@ fn assemble(brep: &Brep, samples: &[Vec<Vec3>], ids: &SampleIds, meshes: &[FaceM
 			faces.push(index as u32);
 		}
 	}
-	WatertightMesh::new(Mesh { positions, triangles }, faces)
+	let result = WatertightMesh::new(Mesh { positions, triangles }, faces)?;
+	if options.check_self_intersection
+		&& let Some(pair) = result.mesh().self_intersections(1).first()
+	{
+		return Err(Error::SelfIntersection {
+			faces: pair.map(|t| result.triangle_faces()[t as usize] as usize),
+		});
+	}
+	Ok(result)
 }

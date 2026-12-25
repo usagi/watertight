@@ -23,6 +23,12 @@ pub enum Error {
 	},
 	/// The mesh failed the final connectivity check.
 	NotWatertight(Box<MeshReport>),
+	/// The surface crosses or touches itself. Either the B-rep does so too, or
+	/// parts of it are closer together than the tolerance can resolve.
+	SelfIntersection {
+		/// Faces of the first pair of triangles found.
+		faces: [usize; 2],
+	},
 }
 
 /// An inconsistency in the topology of a B-rep.
@@ -146,6 +152,7 @@ impl fmt::Display for Error {
 			Self::EdgeTooFine { edge } => write!(f, "edge {edge} needs too many segments at this tolerance"),
 			Self::Face { face, error } => write!(f, "face {face}: {error}"),
 			Self::NotWatertight(report) => write!(f, "the mesh is not watertight: {report:?}"),
+			Self::SelfIntersection { faces: [a, b] } => write!(f, "the mesh intersects itself between faces {a} and {b}"),
 		}
 	}
 }

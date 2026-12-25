@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use std::f64::consts::PI;
-use watertight::{Error, FaceError, Options, TopologyError, Vec3, WatertightMesh, tessellate};
+use watertight::{Brep, Error, FaceError, Options, TopologyError, Vec3, WatertightMesh, tessellate};
 
 /// Genus-zero solids have an Euler characteristic of 2, the drilled box has 0.
 fn euler(name: &str) -> i64 {
@@ -301,6 +301,61 @@ fn a_flat_pillow_is_refused() {
 	b.polygon(&v, vec![]);
 	b.polygon(&[v[3], v[2], v[1], v[0]], vec![]);
 	assert!(matches!(tessellate(&b.brep, &Options::new(0.1)), Err(Error::NotWatertight(r)) if r.non_manifold_edges == 1));
+}
+
+#[test]
+fn solids_that_cross_or_touch_themselves_are_refused() {
+	let shifted = |by: Vec3| [by, X, Y, Z];
+	let options = Options::new(0.05);
+	let crosses = |brep: &Brep, options: &Options| match tessellate(brep, options) {
+		Ok(mesh) => {
+			assert!(mesh.report().is_watertight());
+			false
+		}
+		Err(Error::SelfIntersection { faces: [a, b] }) => {
+			assert_ne!(a, b);
+			true
+		}
+		Err(e) => panic!("{e}"),
+	};
+	let ball_at = |x: f64| join(ball(HOME, 1.0).0, &ball(shifted(X * x), 1.0).0, false);
+	assert!(crosses(&ball_at(1.9), &options));
+	assert!(!crosses(&ball_at(2.1), &options));
+
+	// A corner that just touches the middle of a side, and one that just does not.
+	let cube = cuboid(Vec3::new(2.0, 2.0, 2.0));
+	let cone_at = |z: f64| join(cube.clone(), &tipped_cone([Vec3::new(1.0, 0.75, z), X, -Y, -Z], 0.5, 1.0).0, false);
+	assert!(crosses(&cone_at(3.0), &options));
+	assert!(!crosses(&cone_at(3.0 + 1e-12), &options));
+
+	// The check can be turned off, and the mesh can still be asked.
+	let unchecked = tessellate(
+		&ball_at(1.9),
+		&Options {
+			check_self_intersection: false,
+			..options
+		},
+	)
+	.unwrap();
+	assert!(unchecked.mesh().self_intersections(usize::MAX).len() > 3);
+	assert_eq!(unchecked.mesh().self_intersections(3).len(), 3);
+	assert_eq!(unchecked.mesh().self_intersections(0), Vec::<[u32; 2]>::new());
+}
+
+#[test]
+fn gaps_smaller_than_the_tolerance_are_refused_until_it_is_fine_enough() {
+	// A ball in a cavity that is only slightly larger.
+	let shell = join(ball(HOME, 2.0).0, &ball(HOME, 1.0).0, true);
+	// The seam gives it other triangles; scaled copies of one mesh would never cross.
+	let brep = join(shell, &seamed_ball(HOME, 0.99).0, false);
+	assert!(matches!(
+		tessellate(&brep, &Options::new(0.2)),
+		Err(Error::SelfIntersection { faces: [1, 2] })
+	));
+	let mesh = tessellate(&brep, &Options::new(0.003)).unwrap();
+	assert_eq!(mesh.report().euler_characteristic(), 6);
+	let volume = 4.0 / 3.0 * PI * (8.0 - 1.0 + 0.99 * 0.99 * 0.99);
+	assert!((mesh.report().volume - volume).abs() < 0.25);
 }
 
 #[test]
