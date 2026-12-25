@@ -1,0 +1,16 @@
+# Not part of the published crate: runs watertight on real STEP files.
+[package]
+name = "step-check"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+step-p21 = "=0.1.1"
+watertight = { path = "../.." }
+
+[profile.release]
+debug = 1
