@@ -1,0 +1,366 @@
+//! Repairing and rebuilding broken meshes.
+
+mod common;
+
+use common::*;
+use std::f64::consts::PI;
+use watertight::{
+	Changes, Error, Mesh, Options, RemeshOptions, RepairOptions, Unrepaired, Vec3, WatertightMesh, remesh, repair, tessellate,
+};
+
+struct Random(u64);
+
+impl Random {
+	fn next(&mut self) -> f64 {
+		self.0 = self
+			.0
+			.wrapping_mul(6_364_136_223_846_793_005)
+			.wrapping_add(1_442_695_040_888_963_407);
+		(self.0 >> 11) as f64 / (1_u64 << 53) as f64
+	}
+
+	fn below(&mut self, n: usize) -> usize {
+		(self.next() * n as f64) as usize
+	}
+
+	fn point(&mut self, size: f64) -> Vec3 {
+		Vec3::new(self.next() - 0.5, self.next() - 0.5, self.next() - 0.5) * (2.0 * size)
+	}
+}
+
+/// A few solids of about unit size with exact volumes, as meshes.
+fn meshes(tolerance: f64) -> Vec<(&'static str, Mesh)> {
+	let wanted = [
+		"cuboid",
+		"drilled",
+		"pockets",
+		"frustum",
+		"ring",
+		"capsule",
+		"donut",
+		"rounded-slice",
+		"pulley",
+	];
+	let solids = reference_solids().into_iter().filter(|s| wanted.contains(&s.0));
+	solids
+		.map(|(name, brep, _)| (name, tessellate(&brep, &Options::new(tolerance)).unwrap().into_mesh()))
+		.collect()
+}
+
+/// Every triangle with vertices of its own, as in an STL file.
+fn unshared(mesh: &Mesh) -> Mesh {
+	let positions = mesh.triangles.iter().flat_map(|t| t.map(|v| mesh.positions[v as usize])).collect();
+	Mesh {
+		positions,
+		triangles: (0..mesh.triangles.len() as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
+	}
+}
+
+fn volume(mesh: &Mesh) -> f64 {
+	mesh.check().volume
+}
+
+fn assert_sound(name: &str, mesh: &WatertightMesh) {
+	let r = mesh.report();
+	assert!(
+		r.is_watertight() && r.non_manifold_vertices == 0 && r.unused_vertices == 0,
+		"{name}: {r:?}"
+	);
+	assert_eq!(mesh.mesh().self_intersections(1), Vec::<[u32; 2]>::new(), "{name}");
+}
+
+#[test]
+fn a_fine_mesh_is_left_alone() {
+	for (name, mesh) in meshes(0.02) {
+		let repaired = repair(&mesh, &RepairOptions::new(1e-9)).unwrap_or_else(|e| panic!("{name}: {e}"));
+		assert_eq!(repaired.changes, Changes::default(), "{name}");
+		assert_eq!(repaired.mesh.mesh(), &mesh, "{name}");
+	}
+}
+
+#[test]
+fn separate_triangles_are_joined() {
+	let mut random = Random(1);
+	for (name, mesh) in meshes(0.02) {
+		let mut soup = unshared(&mesh);
+		// Move every corner a little, so that nothing matches exactly any more.
+		for p in &mut soup.positions {
+			*p = *p + random.point(1e-7);
+		}
+		let repaired = repair(&soup, &RepairOptions::new(1e-6)).unwrap_or_else(|e| panic!("{name}: {e}"));
+		assert_sound(name, &repaired.mesh);
+		assert_eq!(repaired.mesh.report().vertices, mesh.positions.len(), "{name}");
+		assert_eq!(
+			(repaired.changes.filled_holes, repaired.changes.removed_triangles),
+			(0, 0),
+			"{name}"
+		);
+		assert!((repaired.mesh.report().volume - volume(&mesh)).abs() < 1e-4, "{name}");
+	}
+}
+
+#[test]
+fn holes_flips_and_doubles_are_repaired() {
+	let mut random = Random(2);
+	for round in 0..20 {
+		for (name, mesh) in meshes(0.05) {
+			let mut broken = unshared(&mesh);
+			for _ in 0..3 {
+				broken.triangles.remove(random.below(broken.triangles.len()));
+			}
+			for _ in 0..broken.triangles.len() / 5 {
+				let i = random.below(broken.triangles.len());
+				broken.triangles[i].swap(0, 1);
+			}
+			for _ in 0..4 {
+				broken.triangles.push(broken.triangles[random.below(broken.triangles.len())]);
+			}
+			let repaired = repair(&broken, &RepairOptions::new(1e-9)).unwrap_or_else(|e| panic!("{name} {round}: {e}"));
+			assert_sound(name, &repaired.mesh);
+			let changes = repaired.changes;
+			assert!(
+				(1..=3).contains(&changes.filled_holes) && changes.added_triangles == 3 && changes.removed_triangles == 4,
+				"{name} {round}: {changes:?}"
+			);
+			// Single missing triangles come back exactly; pairs may be split the other way.
+			assert!((repaired.mesh.report().volume - volume(&mesh)).abs() < 0.02, "{name} {round}");
+		}
+	}
+}
+
+#[test]
+fn an_inside_out_mesh_is_turned_but_cavities_stay() {
+	let shell = join(ball(HOME, 2.0).0, &ball(HOME, 1.0).0, true);
+	let mesh = tessellate(&shell, &Options::new(0.05)).unwrap().into_mesh();
+	let expected = volume(&mesh);
+	assert!((expected - 4.0 / 3.0 * PI * 7.0).abs() < 2.0);
+	assert_eq!(repair(&mesh, &RepairOptions::new(0.0)).unwrap().changes, Changes::default());
+	let mut turned = mesh.clone();
+	turned.triangles.iter_mut().for_each(|t| t.swap(0, 1));
+	let repaired = repair(&turned, &RepairOptions::new(0.0)).unwrap();
+	assert_eq!(repaired.changes.flipped_triangles, mesh.triangles.len());
+	assert!((repaired.mesh.report().volume - expected).abs() < 1e-9);
+}
+
+#[test]
+fn seams_with_different_vertices_are_closed() {
+	// The side of a box that is divided more finely than its neighbours.
+	let mut mesh = tessellate(&cuboid(Vec3::new(1.0, 1.0, 1.0)), &Options::new(0.1))
+		.unwrap()
+		.into_mesh();
+	let top = |m: &Mesh, t: &[u32; 3]| t.iter().all(|&v| m.positions[v as usize].z > 0.5);
+	let copy = mesh.clone();
+	mesh.triangles.retain(|t| !top(&copy, t));
+	let n = 5_u32;
+	let first = mesh.positions.len() as u32;
+	for i in 0..=n {
+		for j in 0..=n {
+			mesh.positions
+				.push(Vec3::new(f64::from(i) / f64::from(n), f64::from(j) / f64::from(n), 1.0));
+		}
+	}
+	for i in 0..n {
+		for j in 0..n {
+			let k = first + i * (n + 1) + j;
+			mesh.triangles.extend([[k, k + n + 1, k + n + 2], [k, k + n + 2, k + 1]]);
+		}
+	}
+	let repaired = repair(&mesh, &RepairOptions::new(1e-9)).unwrap();
+	assert_sound("seam", &repaired.mesh);
+	assert_eq!(repaired.changes.merged_vertices, 4);
+	assert_eq!((repaired.changes.divided_triangles > 0, repaired.changes.filled_holes), (true, 0));
+	assert!((repaired.mesh.report().volume - 1.0).abs() < 1e-12);
+
+	// The same with a triangle without area along one edge.
+	let sliver = [first, first + 2, first + 1];
+	let mut with_sliver = mesh.clone();
+	with_sliver.triangles.push(sliver);
+	assert_eq!(repair(&with_sliver, &RepairOptions::new(1e-9)).unwrap().mesh, repaired.mesh);
+}
+
+#[test]
+fn whatever_cannot_be_repaired_is_reported() {
+	let options = RepairOptions::new(1e-9);
+	let cube = tessellate(&cuboid(Vec3::new(1.0, 1.0, 1.0)), &Options::new(0.1))
+		.unwrap()
+		.into_mesh();
+	let unrepaired = |mesh: &Mesh, options: &RepairOptions| match repair(mesh, options) {
+		Err(Error::Unrepaired(e)) => e,
+		other => panic!("{other:?}"),
+	};
+
+	// A wall in the middle, between two opposite edges.
+	let mut walled = cube.clone();
+	let find = |x: f64, y: f64, z: f64| {
+		cube.positions
+			.iter()
+			.position(|p| (*p - Vec3::new(x, y, z)).length() < 1e-9)
+			.unwrap() as u32
+	};
+	let (a, b, c, d) = (find(0.0, 0.0, 0.0), find(1.0, 1.0, 0.0), find(1.0, 1.0, 1.0), find(0.0, 0.0, 1.0));
+	walled.triangles.extend([[a, b, c], [a, c, d]]);
+	assert!(matches!(unrepaired(&walled, &options), Unrepaired::NonManifoldEdge(_)));
+
+	let mut open = cube.clone();
+	open.triangles.truncate(10);
+	assert!(matches!(
+		unrepaired(
+			&open,
+			&RepairOptions {
+				max_hole_edges: 3,
+				..options
+			}
+		),
+		Unrepaired::LargeHole { edges: 4, .. }
+	));
+	assert_sound("open", &repair(&open, &options).unwrap().mesh);
+
+	// Two overlapping cubes.
+	let mut crossing = cube.clone();
+	crossing
+		.positions
+		.extend(cube.positions.iter().map(|&p| p + Vec3::new(0.5, 0.4, 0.3)));
+	crossing.triangles.extend(cube.triangles.iter().map(|t| t.map(|v| v + 8)));
+	assert!(matches!(unrepaired(&crossing, &options), Unrepaired::SelfIntersection(_)));
+
+	let strip = |twist: bool| {
+		let n = 24_u32;
+		let mut mesh = Mesh::default();
+		for i in 0..n {
+			let angle = f64::from(i) / f64::from(n) * 2.0 * PI;
+			let tilt = if twist { angle * 0.5 } else { 0.0 };
+			let out = Vec3::new(angle.cos_(), angle.sin_(), 0.0);
+			let across = (out * tilt.cos_() + Z * tilt.sin_()) * 0.3;
+			mesh.positions.extend([out - across, out + across]);
+		}
+		for i in 0..n {
+			let (a, b) = (2 * i, 2 * i + 1);
+			let (c, d) = if i + 1 < n {
+				(a + 2, b + 2)
+			} else if twist {
+				(1, 0)
+			} else {
+				(0, 1)
+			};
+			mesh.triangles.extend([[a, b, d], [a, d, c]]);
+		}
+		mesh
+	};
+	assert_eq!(unrepaired(&strip(true), &options), Unrepaired::OneSided);
+
+	let mut nothing = cube.clone();
+	nothing.triangles = vec![[0, 0, 1], [1, 2, 2]];
+	assert_eq!(unrepaired(&nothing, &options), Unrepaired::Empty);
+	assert!(matches!(repair(&Mesh::default(), &options), Err(Error::InvalidMesh(_))));
+	nothing.triangles = vec![[0, 1, 99]];
+	assert!(matches!(repair(&nothing, &options), Err(Error::InvalidMesh(_))));
+}
+
+#[test]
+fn rebuilt_solids_keep_their_volume() {
+	for (name, mesh) in meshes(0.01) {
+		let expected = volume(&mesh);
+		let mut last = f64::INFINITY;
+		for cell in [0.2, 0.1, 0.05] {
+			let rebuilt = remesh(&unshared(&mesh), &RemeshOptions::new(cell)).unwrap_or_else(|e| panic!("{name} at {cell}: {e}"));
+			assert_sound(name, &rebuilt);
+			let error = (rebuilt.report().volume - expected).abs() / expected;
+			assert!(error < last.max(0.01), "{name} at {cell}: {error} after {last}");
+			last = error;
+		}
+		assert!(last < 0.02, "{name}: {last}");
+	}
+}
+
+#[test]
+fn overlapping_solids_are_united() {
+	let distance = 1.2;
+	let two = join(ball(HOME, 1.0).0, &seamed_ball([X * distance, X, Y, Z], 1.0).0, false);
+	let mesh = tessellate(
+		&two,
+		&Options {
+			check_self_intersection: false,
+			..Options::new(0.002)
+		},
+	)
+	.unwrap()
+	.into_mesh();
+	let rebuilt = remesh(&mesh, &RemeshOptions::new(0.04)).unwrap();
+	assert_sound("union", &rebuilt);
+	assert_eq!(rebuilt.report().euler_characteristic(), 2);
+	let lens = PI * (4.0 + distance) * (2.0 - distance) * (2.0 - distance) / 12.0;
+	let expected = 8.0 / 3.0 * PI - lens;
+	assert!(
+		(rebuilt.report().volume - expected).abs() < 0.03 * expected,
+		"{} for {expected}",
+		rebuilt.report().volume
+	);
+}
+
+#[test]
+fn large_holes_are_bridged() {
+	// A ball without a tenth of its triangles, all in one place, and one with many gaps.
+	let mesh = tessellate(&ball(HOME, 1.0).0, &Options::new(0.003)).unwrap().into_mesh();
+	let mut capless = mesh.clone();
+	capless.triangles.retain(|t| t.iter().all(|&v| mesh.positions[v as usize].z < 0.8));
+	let mut random = Random(5);
+	let mut sieve = mesh.clone();
+	sieve.triangles.retain(|_| random.next() > 0.1);
+	for (name, broken, tolerance) in [("capless", capless, 0.05), ("sieve", sieve, 0.02)] {
+		let rebuilt = remesh(&broken, &RemeshOptions::new(0.07)).unwrap();
+		assert_sound(name, &rebuilt);
+		assert_eq!(rebuilt.report().euler_characteristic(), 2, "{name}");
+		let expected = 4.0 / 3.0 * PI;
+		assert!(
+			(rebuilt.report().volume - expected).abs() < tolerance * expected,
+			"{name}: {}",
+			rebuilt.report().volume
+		);
+	}
+}
+
+#[test]
+fn any_garbage_gives_a_sound_mesh_or_nothing() {
+	let mut random = Random(9);
+	let mut rebuilt = 0;
+	for case in 0..60 {
+		let count = 3 + 2 * case;
+		let positions: Vec<Vec3> = (0..count).map(|_| random.point(1.0)).collect();
+		let triangles = (0..count * 3).map(|_| [0; 3].map(|_| random.below(count) as u32)).collect();
+		match remesh(&Mesh { positions, triangles }, &RemeshOptions::new(0.19)) {
+			Ok(mesh) => {
+				assert_sound("garbage", &mesh);
+				assert!(mesh.report().volume > 0.0);
+				rebuilt += 1;
+			}
+			Err(e) => assert_eq!(e, Error::Unrepaired(Unrepaired::Empty), "{case}"),
+		}
+	}
+	assert!(rebuilt > 40, "{rebuilt}");
+}
+
+#[test]
+fn unusable_sizes_are_refused() {
+	let mesh = meshes(0.1).remove(0).1;
+	for cell in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+		assert!(matches!(remesh(&mesh, &RemeshOptions::new(cell)), Err(Error::InvalidOptions(_))));
+	}
+	assert_eq!(remesh(&mesh, &RemeshOptions::new(1e-9)), Err(Error::TooManyCells));
+	assert_eq!(remesh(&mesh, &RemeshOptions::new(50.0)), Err(Error::Unrepaired(Unrepaired::Empty)));
+}
+
+#[test]
+fn fingerprints_match_on_every_platform() {
+	let mut random = Random(4);
+	let mut actual = Vec::new();
+	for (name, mesh) in meshes(0.02) {
+		let mut broken = unshared(&mesh);
+		broken.triangles.retain(|_| random.next() > 0.02);
+		let repaired =
+			repair(&broken, &RepairOptions::new(1e-9)).map_or_else(|e| e.to_string(), |r| format!("{:016x}", r.mesh.mesh().fingerprint()));
+		let rebuilt = remesh(&broken, &RemeshOptions::new(0.08)).unwrap();
+		actual.push(format!("{name} {repaired} {:016x}", rebuilt.mesh().fingerprint()));
+	}
+	let expected = include_str!("repair-fingerprints.txt");
+	assert_eq!(actual.join("\n"), expected.trim_end(), "\nactual:\n{}\n", actual.join("\n"));
+}

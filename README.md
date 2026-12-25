@@ -23,6 +23,27 @@ let mesh = watertight::tessellate(&brep, &watertight::Options::new(0.01))?;
 assert!(mesh.report().is_watertight());
 ```
 
+## Repairing meshes
+
+Triangle meshes from other sources can be made watertight in two ways:
+
+| | `repair` | `remesh` |
+| --- | --- | --- |
+| Shape | Kept, except where something is wrong | Rebuilt from small cells |
+| Handles | Unshared vertices, narrow gaps, holes, flipped, doubled and empty triangles | Anything, including crossing parts and large holes |
+| Can fail | Yes, with the kind and the place of the defect | Only if nothing encloses a volume, or the cells are too small |
+| Loses | Details smaller than the tolerance | Sharp edges, and details smaller than a cell |
+
+```rust,ignore
+let fixed = watertight::repair(&mesh, &watertight::RepairOptions::new(1e-6))?;
+println!("{:?}", fixed.changes); // everything that was changed
+let rebuilt = watertight::remesh(&mesh, &watertight::RemeshOptions::new(0.05))?;
+```
+
+The triangles should mostly agree about which side is the outside. `repair` turns those that differ from their neighbours; for `remesh`, patches that face the wrong way count as holes.
+
+Repairs are never silent: `repair` returns a list of its changes, and an unchanged mesh keeps its exact values.
+
 ## What is guaranteed
 
 - **Closed topology:** every mesh edge is used by exactly two triangles, in opposite directions. Otherwise you get an error, never a partial or silently repaired mesh.
@@ -33,7 +54,7 @@ assert!(mesh.report().is_watertight());
 
 - Walls and gaps thinner than the tolerance can collapse or cross. Such results are refused, not repaired; use a finer tolerance.
 - The self-intersection check is fast for compact triangles, but takes quadratic time for thousands of long, tilted slivers, as on a slender cylinder at an extreme tolerance.
-- Open shells, non-manifold solids and inconsistent input are refused, not repaired.
+- `tessellate` refuses open shells, non-manifold solids and inconsistent input; it does not repair them.
 
 ## Supported geometry
 

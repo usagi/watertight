@@ -116,6 +116,23 @@ impl Mesh {
 		report
 	}
 
+	/// Fails if a position or an index is unusable.
+	pub(crate) fn validate(&self) -> Result<(), Error> {
+		if self.triangles.is_empty() {
+			return Err(Error::InvalidMesh("there are no triangles"));
+		}
+		if self.positions.len() >= u32::MAX as usize / 4 || self.triangles.len() >= u32::MAX as usize / 4 {
+			return Err(Error::InvalidMesh("there are too many elements"));
+		}
+		if self.positions.iter().any(|p| !p.is_valid()) {
+			return Err(Error::InvalidMesh("a position is not finite or too large"));
+		}
+		if self.triangles.iter().flatten().any(|&v| v as usize >= self.positions.len()) {
+			return Err(Error::InvalidMesh("a triangle refers to a missing vertex"));
+		}
+		Ok(())
+	}
+
 	/// Finds pairs of triangles that touch anywhere but in shared vertices or
 	/// edges, and stops after `limit` pairs. The result is exact and sorted.
 	///
@@ -190,7 +207,8 @@ impl WatertightMesh {
 		self.mesh
 	}
 
-	/// For every triangle, the index of the B-rep face it belongs to.
+	/// For every triangle, the index of the B-rep face it belongs to. Empty if the
+	/// mesh was not made from a B-rep.
 	#[must_use]
 	pub fn triangle_faces(&self) -> &[u32] {
 		&self.faces

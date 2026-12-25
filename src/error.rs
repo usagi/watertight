@@ -1,4 +1,4 @@
-use crate::MeshReport;
+use crate::{MeshReport, Vec3};
 use std::fmt;
 
 /// Why a tessellation was refused.
@@ -29,6 +29,36 @@ pub enum Error {
 		/// Faces of the first pair of triangles found.
 		faces: [usize; 2],
 	},
+	/// A mesh to be repaired is unusable.
+	InvalidMesh(&'static str),
+	/// A mesh could not be repaired without changing its shape.
+	/// [`remesh`](crate::remesh) can still rebuild it.
+	Unrepaired(Unrepaired),
+	/// The cells are so small that there would be too many.
+	TooManyCells,
+}
+
+/// What stopped a repair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Unrepaired {
+	/// More than two triangles share an edge between these positions.
+	NonManifoldEdge([Vec3; 2]),
+	/// The surface has only one side, like a Möbius strip.
+	OneSided,
+	/// A hole starting at this position has more edges than allowed.
+	LargeHole {
+		/// A position on the rim.
+		at: Vec3,
+		/// Number of edges of the rim.
+		edges: usize,
+	},
+	/// A hole starting at this position cannot be filled with its own vertices.
+	Hole(Vec3),
+	/// The surface crosses or touches itself near this position.
+	SelfIntersection(Vec3),
+	/// Nothing is left that encloses a volume.
+	Empty,
 }
 
 /// An inconsistency in the topology of a B-rep.
@@ -152,7 +182,24 @@ impl fmt::Display for Error {
 			Self::EdgeTooFine { edge } => write!(f, "edge {edge} needs too many segments at this tolerance"),
 			Self::Face { face, error } => write!(f, "face {face}: {error}"),
 			Self::NotWatertight(report) => write!(f, "the mesh is not watertight: {report:?}"),
+			Self::InvalidMesh(what) => write!(f, "invalid mesh: {what}"),
+			Self::Unrepaired(e) => write!(f, "the mesh could not be repaired: {e}"),
+			Self::TooManyCells => write!(f, "the cells are too small for the size of the mesh"),
 			Self::SelfIntersection { faces: [a, b] } => write!(f, "the mesh intersects itself between faces {a} and {b}"),
+		}
+	}
+}
+
+impl fmt::Display for Unrepaired {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let at = |f: &mut fmt::Formatter<'_>, what: &str, p: &Vec3| write!(f, "{what} near ({}, {}, {})", p.x, p.y, p.z);
+		match self {
+			Self::NonManifoldEdge([p, _]) => at(f, "more than two triangles share an edge", p),
+			Self::OneSided => write!(f, "the surface has only one side"),
+			Self::LargeHole { at: p, edges } => at(f, &format!("there is a hole with {edges} edges"), p),
+			Self::Hole(p) => at(f, "there is a hole that cannot be filled", p),
+			Self::SelfIntersection(p) => at(f, "the surface crosses or touches itself", p),
+			Self::Empty => write!(f, "nothing encloses a volume"),
 		}
 	}
 }
@@ -215,8 +262,15 @@ impl fmt::Display for GeometryError {
 
 impl std::error::Error for Error {}
 impl std::error::Error for TopologyError {}
+impl std::error::Error for Unrepaired {}
 impl std::error::Error for FaceError {}
 impl std::error::Error for GeometryError {}
+
+impl From<Unrepaired> for Error {
+	fn from(e: Unrepaired) -> Self {
+		Self::Unrepaired(e)
+	}
+}
 
 impl From<TopologyError> for Error {
 	fn from(e: TopologyError) -> Self {

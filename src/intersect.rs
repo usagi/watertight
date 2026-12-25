@@ -128,9 +128,9 @@ fn flat_segments_meet(p: Coord<f64>, q: Coord<f64>, a: Coord<f64>, b: Coord<f64>
 
 /// An axis-aligned box.
 #[derive(Clone, Copy)]
-struct Bounds {
-	low: [f64; 3],
-	high: [f64; 3],
+pub(crate) struct Bounds {
+	pub low: [f64; 3],
+	pub high: [f64; 3],
 }
 
 impl Bounds {
@@ -139,13 +139,24 @@ impl Bounds {
 		high: [f64::NEG_INFINITY; 3],
 	};
 
-	fn of(t: &Triangle) -> Self {
-		t.iter().fold(Self::EMPTY, |b, p| {
-			b.union(&Self {
-				low: [p.x, p.y, p.z],
-				high: [p.x, p.y, p.z],
-			})
-		})
+	pub fn of(t: &Triangle) -> Self {
+		Self::of_points(t)
+	}
+
+	pub fn of_points(points: &[Vec3]) -> Self {
+		let point = |p: &Vec3| Self {
+			low: [p.x, p.y, p.z],
+			high: [p.x, p.y, p.z],
+		};
+		points.iter().fold(Self::EMPTY, |b, p| b.union(&point(p)))
+	}
+
+	/// Grown by a distance on all sides.
+	pub fn grown(&self, by: f64) -> Self {
+		Self {
+			low: self.low.map(|x| x - by),
+			high: self.high.map(|x| x + by),
+		}
 	}
 
 	fn union(&self, o: &Self) -> Self {
@@ -155,7 +166,7 @@ impl Bounds {
 		}
 	}
 
-	fn overlaps(&self, o: &Self) -> bool {
+	pub fn overlaps(&self, o: &Self) -> bool {
 		(0..3).all(|i| self.low[i] <= o.high[i] && o.low[i] <= self.high[i])
 	}
 
@@ -168,13 +179,13 @@ const LEAF: usize = 4;
 
 /// A balanced tree over `items`: the children of node `i` are `2 i + 1` and `2 i + 2`,
 /// and every node covers one half of the items of its parent.
-struct Tree {
+pub(crate) struct Tree {
 	items: Vec<(u32, Bounds)>,
 	nodes: Vec<Bounds>,
 }
 
 impl Tree {
-	fn new(items: Vec<(u32, Bounds)>) -> Self {
+	pub fn new(items: Vec<(u32, Bounds)>) -> Self {
 		let mut depth = 0;
 		while items.len() >> depth > LEAF {
 			depth += 1;
@@ -188,7 +199,37 @@ impl Tree {
 		tree
 	}
 
-	fn is_leaf(&self, node: usize) -> bool {
+	/// Number of nodes.
+	pub fn len(&self) -> usize {
+		self.nodes.len()
+	}
+
+	/// The items of a node that covers this range.
+	pub fn items(&self, start: usize, end: usize) -> impl Iterator<Item = u32> + '_ {
+		self.items[start..end].iter().map(|(i, _)| *i)
+	}
+
+	/// Calls `visit` for every item whose box overlaps another one.
+	pub fn query(&self, bounds: &Bounds, mut visit: impl FnMut(u32)) {
+		let mut stack = vec![(0, 0, self.items.len())];
+		while let Some((node, start, end)) = stack.pop() {
+			if !self.nodes[node].overlaps(bounds) {
+				continue;
+			}
+			if self.is_leaf(node) {
+				self.items[start..end]
+					.iter()
+					.filter(|(_, b)| b.overlaps(bounds))
+					.for_each(|(i, _)| visit(*i));
+			} else {
+				let middle = start + (end - start) / 2;
+				stack.push((2 * node + 2, middle, end));
+				stack.push((2 * node + 1, start, middle));
+			}
+		}
+	}
+
+	pub fn is_leaf(&self, node: usize) -> bool {
 		2 * node + 1 >= self.nodes.len()
 	}
 

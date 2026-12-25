@@ -4,6 +4,8 @@
 //! then use those samples as fixed constraints and refer to them by index, so
 //! neighbouring faces share the very same vertices and no welding is needed.
 //!
+//! [`tessellate`] starts from a B-rep. [`repair`] and [`remesh`] start from triangles.
+//!
 //! The same crate version, input and options give bit-identical output on every
 //! supported platform. 32-bit x86 without SSE2 is not supported.
 //!
@@ -24,18 +26,23 @@ mod mesh;
 mod nurbs;
 mod periodic;
 mod planar;
+mod remesh;
+mod repair;
 mod revolved;
 mod sphere;
 mod surface;
 mod tessellate;
 mod torus;
 mod unroll;
+mod winding;
 
 pub use brep::{Brep, Coedge, Edge, Face};
 pub use curve::{Arc, Curve, NurbsCurve};
-pub use error::{Error, FaceError, GeometryError, TopologyError};
+pub use error::{Error, FaceError, GeometryError, TopologyError, Unrepaired};
 pub use math::{Frame, Vec3};
 pub use mesh::{Mesh, MeshReport, WatertightMesh};
 pub use nurbs::NurbsSurface;
+pub use remesh::{RemeshOptions, remesh};
+pub use repair::{Changes, RepairOptions, Repaired, repair};
 pub use surface::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
 pub use tessellate::{Options, tessellate};

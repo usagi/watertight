@@ -1,0 +1,9 @@
+cuboid 04d28fcaed7bcbb1 29b064f75c30e35a
+drilled 153b0c45e56b3c95 dfc994902520cc0c
+pockets 7ea2bfc12e34d966 b0b74a8d01b69b66
+frustum ba61b9d365ec00a1 9c879d543bedc32b
+ring 5b57b9ccd1634f86 c0afa2677a541545
+capsule ce1a661589a0e880 15ba66de2bf5ad8d
+donut 4d117dad71021348 1e23d21c88d024a3
+rounded-slice 91d64daafd87ddb9 9a4cb4980b30aa0c
+pulley 7b21ebe1c837f48f 093df9b78b8b8b9b
