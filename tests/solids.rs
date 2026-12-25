@@ -1,0 +1,256 @@
+//! Watertightness, accuracy and reproducibility on solids with known volume.
+
+mod common;
+
+use common::*;
+use std::f64::consts::PI;
+use watertight::{Error, FaceError, Options, TopologyError, Vec3, WatertightMesh, tessellate};
+
+/// Genus-zero solids have an Euler characteristic of 2, the drilled box has 0.
+fn euler(name: &str) -> i64 {
+	if name == "drilled" { 0 } else { 2 }
+}
+
+fn assert_sound(name: &str, mesh: &WatertightMesh) {
+	let r = mesh.report();
+	assert!(r.is_watertight(), "{name}: {r:?}");
+	assert_eq!(
+		(
+			r.non_manifold_vertices,
+			r.unused_vertices,
+			r.repeated_positions,
+			r.zero_area_triangles
+		),
+		(0, 0, 0, 0),
+		"{name}"
+	);
+	assert_eq!(r.euler_characteristic(), euler(name), "{name}: {r:?}");
+}
+
+#[test]
+fn solids_are_watertight_and_accurate() {
+	for (name, brep, volume) in reference_solids() {
+		let mut last_error = f64::INFINITY;
+		for tolerance in [0.5, 0.1, 0.01, 0.001] {
+			let mesh = tessellate(&brep, &Options::new(tolerance)).unwrap_or_else(|e| panic!("{name} at {tolerance}: {e}"));
+			assert_sound(name, &mesh);
+			let deviation = mesh.measure_deviation(&brep);
+			assert!(
+				deviation <= tolerance * (1.0 + 1e-6),
+				"{name} at {tolerance}: deviation {deviation}"
+			);
+			let error = (mesh.report().volume - volume).abs() / volume;
+			assert!(
+				error <= last_error * 1.001 + 1e-12,
+				"{name} at {tolerance}: volume error {error} after {last_error}"
+			);
+			last_error = error;
+		}
+		assert!(last_error < 2e-3, "{name}: volume error {last_error}");
+	}
+}
+
+#[test]
+fn faces_meet_exactly_at_the_edge_samples() {
+	// Mesh edges between two different faces are the edge segments, and nothing else.
+	for (name, brep, _) in reference_solids() {
+		let mesh = tessellate(&brep, &Options::new(0.01)).unwrap();
+		let mut owner = std::collections::BTreeMap::new();
+		for (t, &f) in mesh.mesh().triangles.iter().zip(mesh.triangle_faces()) {
+			for i in 0..3 {
+				owner.insert((t[i], t[(i + 1) % 3]), f);
+			}
+		}
+		let borders: Vec<_> = owner
+			.iter()
+			.filter(|((a, b), f)| a < b && owner[&(*b, *a)] != **f)
+			.map(|(e, _)| *e)
+			.collect();
+		let positions = &mesh.mesh().positions;
+		let on_edge = |p: Vec3, face: u32| brep.faces[face as usize].surface.distance(p) < 1e-9;
+		for (a, b) in borders {
+			for v in [a, b] {
+				assert!(
+					on_edge(positions[v as usize], owner[&(a, b)]) && on_edge(positions[v as usize], owner[&(b, a)]),
+					"{name}"
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn fine_tolerances_stay_watertight() {
+	let (brep, volume) = pocketed_cylinder(1.0, 0.7, 3.0, &[[0.4, 0.4, 0.5, 1.2], [PI, 0.3, 1.0, 2.5]]);
+	let mesh = tessellate(&brep, &Options::new(1e-7)).unwrap();
+	assert_sound("fine", &mesh);
+	assert!((mesh.report().volume - volume).abs() < 1e-5);
+}
+
+#[test]
+fn windows_in_any_position_are_cut_around() {
+	for i in 0..60 {
+		let centre = -PI + f64::from(i) * 0.105;
+		let pockets = [
+			[centre, 0.5, 0.1, 0.9],
+			[centre + 1.3, 0.55, 0.3, 0.6],
+			[centre + 2.6, 0.6, 0.05, 0.95],
+			[centre + 4.4, 1.0, 0.4, 0.5],
+		];
+		let (brep, volume) = pocketed_cylinder(1.0, 0.8, 1.0, &pockets);
+		for tolerance in [0.3, 0.02, 0.002] {
+			let mesh = tessellate(&brep, &Options::new(tolerance)).unwrap_or_else(|e| panic!("{centre} at {tolerance}: {e}"));
+			assert_sound("windows", &mesh);
+			assert!(mesh.measure_deviation(&brep) <= tolerance * (1.0 + 1e-6));
+			assert!((mesh.report().volume - volume).abs() < 4.0 * tolerance);
+		}
+	}
+}
+
+#[test]
+fn rounding_noise_of_tilted_axes_is_harmless() {
+	let mut state = 1_u64;
+	let mut random = |low: f64, high: f64| {
+		state = state
+			.wrapping_mul(6_364_136_223_846_793_005)
+			.wrapping_add(1_442_695_040_888_963_407);
+		low + (high - low) * ((state >> 11) as f64 / (1_u64 << 53) as f64)
+	};
+	for case in 0..200 {
+		let mut vector = |s: f64| Vec3::new(random(-s, s), random(-s, s), random(-s, s));
+		let (origin, z, hint) = (vector(1000.0), vector(1.0), vector(1.0));
+		let unit = |v: Vec3| v * (1.0 / v.length());
+		let z = unit(z);
+		let x = unit(hint - z * hint.dot(z));
+		let mut pockets = Vec::new();
+		let mut start = random(-PI, PI);
+		for _ in 0..3 {
+			let half = random(0.02, 0.9);
+			let low = random(0.05, 1.5);
+			pockets.push([start + half, half, low, random(low + 0.01, 1.99)]);
+			start += 2.0 * half + random(0.01, 0.2);
+		}
+		let (brep, volume) = placed_pocketed_cylinder([origin, x, z.cross(x), z], 1.0, random(0.2, 0.95), 2.0, &pockets);
+		for tolerance in [0.2, 0.005, 1e-4] {
+			let options = Options {
+				input_tolerance: 1e-9,
+				..Options::new(tolerance)
+			};
+			let mesh = tessellate(&brep, &options).unwrap_or_else(|e| panic!("case {case} at {tolerance}: {e}"));
+			let report = mesh.report();
+			assert!(
+				report.is_watertight() && report.euler_characteristic() == 2 && report.non_manifold_vertices == 0,
+				"{case}: {report:?}"
+			);
+			assert!(mesh.measure_deviation(&brep) <= tolerance * (1.0 + 1e-6));
+			// The error is at most the curved area, below 8π here, times the deviation.
+			assert!(
+				(report.volume - volume).abs() < 8.0 * PI * tolerance,
+				"case {case}: {} instead of {volume}",
+				report.volume
+			);
+		}
+	}
+}
+
+#[test]
+fn extreme_sizes_work() {
+	for scale in [1e-6, 1.0, 1e6] {
+		for height in [1e-3, 1.0, 1e4] {
+			let brep = seamless_cylinder(frame(O, Z), scale, height * scale, [0.0, 0.05]);
+			let mesh = tessellate(&brep, &Options::new(1e-3 * scale)).unwrap_or_else(|e| panic!("{scale} {height}: {e}"));
+			assert_sound("extreme", &mesh);
+			assert!(mesh.measure_deviation(&brep) <= 1e-3 * scale * (1.0 + 1e-6));
+		}
+	}
+}
+
+#[test]
+fn shallow_arc_next_to_its_chord_does_not_collapse() {
+	let brep = half_cylinder(1.0, 1.0, 0.1);
+	let mesh = tessellate(&brep, &Options::new(0.1)).unwrap();
+	assert_sound("shallow", &mesh);
+}
+
+#[test]
+fn a_flat_pillow_is_refused() {
+	// Both sides triangulate the same region alike, so inner edges would be used four times.
+	let mut b = Builder::default();
+	let v = [O, X, X * 2.0 + Y * 2.0, Y].map(|p| b.vertex(p));
+	b.polygon(&v, vec![]);
+	b.polygon(&[v[3], v[2], v[1], v[0]], vec![]);
+	assert!(matches!(tessellate(&b.brep, &Options::new(0.1)), Err(Error::NotWatertight(r)) if r.non_manifold_edges == 1));
+}
+
+#[test]
+fn invalid_input_is_refused() {
+	let options = Options::new(0.1);
+	let mut open = cuboid(Vec3::new(1.0, 1.0, 1.0));
+	open.faces.pop();
+	assert!(matches!(
+		tessellate(&open, &options),
+		Err(Error::Topology(TopologyError::OpenEdge { .. }))
+	));
+
+	let mut nan = cuboid(Vec3::new(1.0, 1.0, 1.0));
+	nan.vertices[3].x = f64::NAN;
+	assert_eq!(tessellate(&nan, &options), Err(Error::Topology(TopologyError::InvalidVertex(3))));
+
+	let mut bent = cuboid(Vec3::new(1.0, 1.0, 1.0));
+	bent.vertices[7].z = 1.5;
+	assert!(matches!(
+		tessellate(&bent, &options),
+		Err(Error::Face {
+			error: FaceError::BoundaryOffSurface { .. },
+			..
+		})
+	));
+
+	// The hole is larger than the box.
+	let burst = drilled_box(Vec3::new(1.0, 1.0, 1.0), 0.6);
+	assert!(matches!(tessellate(&burst, &options), Err(Error::Face { .. })));
+
+	assert!(matches!(tessellate(&open, &Options::new(0.0)), Err(Error::InvalidOptions(_))));
+	assert!(matches!(tessellate(&open, &Options::new(f64::NAN)), Err(Error::InvalidOptions(_))));
+}
+
+#[test]
+fn narrow_gap_between_circles_is_resolved() {
+	// Coarse chords of the hole would cross the outer circle without refinement.
+	let mut b = Builder::default();
+	let (low, high) = (frame(O, Z), frame(Z, Z));
+	let shift = Vec3::new(0.045, 0.0, 0.0);
+	let (hole_low, hole_high) = (frame(shift, Z), frame(shift + Z, Z));
+	let (a0, a1) = (b.circle(low, 1.0, 0.0), b.circle(high, 1.0, 0.0));
+	let (h0, h1) = (b.circle(hole_low, 0.95, 0.4), b.circle(hole_high, 0.95, 0.4));
+	b.face(cylinder(low, 1.0), false, vec![vec![fwd(a0)], vec![rev(a1)]]);
+	b.face(cylinder(hole_low, 0.95), true, vec![vec![rev(h0)], vec![fwd(h1)]]);
+	b.face(plane(O, -Z), false, vec![vec![rev(a0)], vec![fwd(h0)]]);
+	b.face(plane(Z, Z), false, vec![vec![fwd(a1)], vec![rev(h1)]]);
+	let mesh = tessellate(
+		&b.brep,
+		&Options {
+			angular_tolerance: PI / 2.0,
+			..Options::new(0.5)
+		},
+	)
+	.unwrap();
+	assert!(mesh.report().is_watertight());
+	assert_eq!(mesh.report().euler_characteristic(), 0);
+	assert!((mesh.report().volume - PI * (1.0 - 0.95 * 0.95)).abs() < 0.1);
+}
+
+#[test]
+fn fingerprints_match_on_every_platform() {
+	let actual: Vec<String> = reference_solids()
+		.iter()
+		.map(|(name, brep, _)| {
+			format!(
+				"{name} {:016x}",
+				tessellate(brep, &Options::new(0.01)).unwrap().mesh().fingerprint()
+			)
+		})
+		.collect();
+	let expected = include_str!("fingerprints.txt");
+	assert_eq!(actual.join("\n"), expected.trim_end(), "\nactual:\n{}\n", actual.join("\n"));
+}

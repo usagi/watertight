@@ -1,0 +1,46 @@
+# watertight
+
+Deterministic, watertight tessellation of boundary representations (B-rep) in pure Rust.
+
+> **Status:** early reference implementation. Not published yet; the API will change.
+
+`watertight` turns a solid made of faces, edges and vertices into a closed triangle mesh. It does not read files: STEP, IFC, DWG and other importers build a `Brep` in memory and pass it in.
+
+## How it works
+
+1. Every edge is sampled once, before any face is touched.
+2. Every face is triangulated with those samples as fixed constraints, referred to by index. Neighbouring faces share the same vertices, so nothing has to be welded.
+3. The connectivity of the result is checked. A `WatertightMesh` cannot be constructed any other way.
+
+```rust,ignore
+let mesh = watertight::tessellate(&brep, &watertight::Options::new(0.01))?;
+assert!(mesh.report().is_watertight());
+```
+
+## What is guaranteed
+
+- **Closed topology:** every mesh edge is used by exactly two triangles, in opposite directions. Otherwise you get an error, never a partial or silently repaired mesh.
+- **Reproducible bits:** the same crate version, input and options give the same output on every supported platform. CI compares fingerprints. 32-bit x86 without SSE2 is not supported.
+
+## What is not
+
+- **Self-intersection is not checked yet.** Closed topology does not rule it out.
+- Open shells, non-manifold solids and inconsistent input are refused, not repaired.
+
+## Supported geometry
+
+| Curves | Surfaces |
+| --- | --- |
+| Line, circular arc, NURBS | Plane, circular cylinder |
+
+Cones, spheres, tori and NURBS surfaces are planned next.
+
+## Example
+
+```sh
+cargo run --release --example export_obj -- pockets 0.01 > pockets.obj
+```
+
+## License
+
+[MIT](LICENSE)

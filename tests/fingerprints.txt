@@ -1,0 +1,8 @@
+cuboid 62bb7a84276c54e1
+seamless 6248418420835cd1
+seamed 0e63fd0909d37e8f
+drilled 36409c486b8c4fe5
+oblique 75b47c51ae88d258
+half f3f5763a0bc07e43
+pockets 9a250e23f5ecc3c7
+tall cdc4def52b3240d4
