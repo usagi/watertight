@@ -1,0 +1,12 @@
+# Not part of the published crate: repairs real triangle meshes.
+[package]
+name = "mesh-check"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+watertight = { path = "../.." }
