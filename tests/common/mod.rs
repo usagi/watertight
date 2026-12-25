@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
-use watertight::{Arc, Brep, Coedge, Cone, Curve, Cylinder, Edge, Face, Frame, NurbsCurve, Plane, Sphere, Surface, Torus, Vec3};
+use watertight::{
+	Arc, Brep, Coedge, Cone, Curve, Cylinder, Edge, Face, Frame, NurbsCurve, NurbsSurface, Plane, Sphere, Surface, Torus, Vec3,
+};
 
 pub const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
 pub const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);
@@ -731,23 +733,23 @@ pub fn pocketed_donut(place: Place, major: f64, minor: f64, inner: f64, pockets:
 		// The walls across the tube are cones; the material is below the first and above the second.
 		let cones = vs.map(|v| p.cone(Z * (-major * (v.sin_() / v.cos_())), Z, 0.0, PI / 2.0 - v));
 		p.b.face(
-			cones[0],
+			cones[0].clone(),
 			true,
 			vec![vec![fwd(spoke[0][0]), fwd(level[0][0]), rev(spoke[0][1]), rev(level[1][0])]],
 		);
 		p.b.face(
-			cones[1],
+			cones[1].clone(),
 			false,
 			vec![vec![fwd(level[1][1]), fwd(spoke[1][1]), rev(level[0][1]), rev(spoke[1][0])]],
 		);
 		let planes = [p.plane(O, tube(1.0, u0).2), p.plane(O, -tube(1.0, u1).2)];
 		p.b.face(
-			planes[0],
+			planes[0].clone(),
 			false,
 			vec![vec![fwd(bend[1][0]), fwd(spoke[1][0]), rev(bend[0][0]), rev(spoke[0][0])]],
 		);
 		p.b.face(
-			planes[1],
+			planes[1].clone(),
 			false,
 			vec![vec![fwd(spoke[0][1]), fwd(bend[0][1]), rev(spoke[1][1]), rev(bend[1][1])]],
 		);
@@ -777,6 +779,157 @@ pub fn torus_solids(place: Place) -> Vec<(&'static str, Brep, f64)> {
 		named("rounded-slice", rounded_slice(place, 1.0, 1.0, 0.3, 2.0)),
 		named("pulley", pulley(place, 1.0, 1.0, 0.3)),
 	]
+}
+
+/// The full circle as nine rational control points: position along X and Y, and weight.
+fn circle_points() -> [(f64, f64, f64); 9] {
+	let w = 0.5_f64.sqrt();
+	let corners = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0)];
+	std::array::from_fn(|i| (f64::from(corners[i].0), f64::from(corners[i].1), if i % 2 == 0 { 1.0 } else { w }))
+}
+
+const CIRCLE_KNOTS: [f64; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+
+/// A profile of rational points (radius, height, weight), turned around the Z axis.
+fn turned(frame: &Frame, degree: usize, knots: &[f64], profile: &[(f64, f64, f64)]) -> Surface {
+	let (x, z) = (frame.x(), frame.z());
+	let y = z.cross(x);
+	let (mut points, mut weights) = (Vec::new(), Vec::new());
+	for (cx, cy, cw) in circle_points() {
+		for &(r, h, w) in profile {
+			points.push(frame.origin() + x * (cx * r) + y * (cy * r) + z * h);
+			weights.push(cw * w);
+		}
+	}
+	Surface::Nurbs(NurbsSurface::new([2, degree], [&CIRCLE_KNOTS, knots], &points, &weights).unwrap())
+}
+
+/// The same solid with every surface replaced by an exact rational B-spline.
+pub fn as_nurbs(brep: &Brep) -> Brep {
+	let mut brep = brep.clone();
+	let mut reach = brep.vertices.iter().map(|v| (*v - brep.vertices[0]).length()).fold(0.0, f64::max);
+	for face in &brep.faces {
+		reach += match &face.surface {
+			Surface::Cylinder(s) => s.radius() * 2.0,
+			Surface::Cone(s) => s.radius() * 2.0,
+			Surface::Sphere(s) => s.radius() * 2.0,
+			Surface::Torus(s) => (s.major_radius() + s.minor_radius()) * 2.0,
+			_ => 0.0,
+		};
+	}
+	let reach = reach.max(1.0) * 1.5;
+	let near = brep.vertices.first().copied().unwrap_or(O);
+	let line = [0.0, 0.0, 1.0, 1.0];
+	for face in &mut brep.faces {
+		let along = |f: &Frame| (near - f.origin()).dot(f.z());
+		face.surface = match &face.surface {
+			Surface::Plane(s) => {
+				let f = s.frame();
+				let y = f.z().cross(f.x());
+				let d = near - f.origin();
+				let middle = f.origin() + f.x() * d.dot(f.x()) + y * d.dot(y);
+				let points =
+					[(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].map(|(a, b)| middle + f.x() * (a * reach) + y * (b * reach));
+				Surface::Nurbs(NurbsSurface::new([1, 1], [&line, &line], &points, &[]).unwrap())
+			}
+			Surface::Cylinder(s) => {
+				let z = along(s.frame());
+				turned(s.frame(), 1, &line, &[(s.radius(), z - reach, 1.0), (s.radius(), z + reach, 1.0)])
+			}
+			Surface::Cone(s) => {
+				let slope = s.half_angle().sin_() / s.half_angle().cos_();
+				let apex = -s.radius() / slope;
+				let top = along(s.frame()).max(apex) + reach;
+				turned(s.frame(), 1, &line, &[(0.0, apex, 1.0), (s.radius() + top * slope, top, 1.0)])
+			}
+			Surface::Sphere(s) => {
+				let (r, w) = (s.radius(), 0.5_f64.sqrt());
+				let frame = Frame::new(s.center(), Vec3::new(0.3, -0.5, 0.8), X).unwrap();
+				let half = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+				turned(
+					&frame,
+					2,
+					&half,
+					&[(0.0, -r, 1.0), (r, -r, w), (r, 0.0, 1.0), (r, r, w), (0.0, r, 1.0)],
+				)
+			}
+			Surface::Torus(s) => {
+				let (major, minor) = (s.major_radius(), s.minor_radius());
+				let profile = circle_points().map(|(x, y, w)| (major + minor * x, minor * y, w));
+				turned(s.frame(), 2, &CIRCLE_KNOTS, &profile)
+			}
+			other => other.clone(),
+		};
+	}
+	brep
+}
+
+/// A block over the unit square times `size` whose top is a B-spline of heights over a
+/// regular grid. All sides are flat, so the top edges are B-splines too.
+pub fn landscape(size: f64, degrees: [usize; 2], knots: [&[f64]; 2], heights: &[f64]) -> Brep {
+	let counts = [knots[0].len() - degrees[0] - 1, knots[1].len() - degrees[1] - 1];
+	// With these abscissas, x and y are linear in the parameters.
+	let places = [0, 1].map(|i| -> Vec<f64> {
+		let p = degrees[i];
+		(0..counts[i])
+			.map(|j| knots[i][j + 1..=j + p].iter().sum::<f64>() / p as f64 * size)
+			.collect()
+	});
+	let point = |i: usize, j: usize| Vec3::new(places[0][i], places[1][j], heights[i * counts[1] + j]);
+	let all: Vec<Vec3> = (0..counts[0])
+		.flat_map(|i| (0..counts[1]).map(move |j| (i, j)))
+		.map(|(i, j)| point(i, j))
+		.collect();
+	let last = [counts[0] - 1, counts[1] - 1];
+	let mut b = Builder::default();
+	let low = [(0.0, 0.0), (size, 0.0), (size, size), (0.0, size)].map(|(x, y)| b.vertex(Vec3::new(x, y, 0.0)));
+	let high = [(0, 0), (last[0], 0), (last[0], last[1]), (0, last[1])].map(|(i, j)| b.vertex(point(i, j)));
+	let rim = [0, 1, 2, 3].map(|side| {
+		let axis = side % 2;
+		let along = (0..counts[axis]).map(|k| match side {
+			0 => point(k, 0),
+			1 => point(last[0], k),
+			2 => point(k, last[1]),
+			_ => point(0, k),
+		});
+		let curve = NurbsCurve::new(degrees[axis], knots[axis].to_vec(), &along.collect::<Vec<_>>(), &[], [0.0, 1.0]).unwrap();
+		// Sides 2 and 3 run in the direction of the parameters too.
+		let ends = [[0, 1], [1, 2], [3, 2], [0, 3]][side];
+		b.edge(high[ends[0]], high[ends[1]], Curve::Nurbs(curve))
+	});
+	let around = [fwd(rim[0]), fwd(rim[1]), rev(rim[2]), rev(rim[3])];
+	b.polygon(&[low[3], low[2], low[1], low[0]], vec![]);
+	for i in 0..4 {
+		let j = (i + 1) % 4;
+		let (bottom, up, down) = (b.line(low[i], low[j]), b.line(low[j], high[j]), b.line(high[i], low[i]));
+		let normal = (b.brep.vertices[low[j]] - b.brep.vertices[low[i]]).cross(Z);
+		let back = Coedge {
+			reversed: !around[i].reversed,
+			..around[i]
+		};
+		b.face(plane(b.brep.vertices[low[i]], normal), false, vec![vec![bottom, up, back, down]]);
+	}
+	let surface = NurbsSurface::new(degrees, knots, &all, &[]).unwrap();
+	b.face(Surface::Nurbs(surface), false, vec![around.to_vec()]);
+	b.brep
+}
+
+/// The volume below such a surface: every control point counts with the width of its basis function.
+pub fn landscape_volume(size: f64, degrees: [usize; 2], knots: [&[f64]; 2], heights: &[f64]) -> f64 {
+	let widths = [0, 1].map(|i| -> Vec<f64> {
+		knots[i]
+			.windows(degrees[i] + 2)
+			.map(|w| (w[degrees[i] + 1] - w[0]) / (degrees[i] + 1) as f64)
+			.collect()
+	});
+	let columns = widths[1].len();
+	heights
+		.iter()
+		.enumerate()
+		.map(|(k, h)| h * widths[0][k / columns] * widths[1][k % columns])
+		.sum::<f64>()
+		* size
+		* size
 }
 
 /// Solids with cones and spheres.
@@ -830,5 +983,27 @@ pub fn reference_solids() -> Vec<(&'static str, Brep, f64)> {
 	];
 	solids.extend(round_solids(HOME));
 	solids.extend(torus_solids(HOME));
+	// The same surfaces as free-form ones, and a landscape with creases.
+	for (name, new) in [
+		("ice-cream", "nurbs-cone"),
+		("seamed-ball", "nurbs-ball"),
+		("pocketed-donut", "nurbs-donut"),
+		("pockets", "nurbs-pockets"),
+	] {
+		let (_, brep, volume) = solids.iter().find(|s| s.0 == name).unwrap();
+		let solid = (new, as_nurbs(brep), *volume);
+		solids.push(solid);
+	}
+	let (creased, quadratic) = (
+		[0.0, 0.0, 0.0, 0.0, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0],
+		[0.0, 0.0, 0.0, 0.4, 0.7, 1.0, 1.0, 1.0],
+	);
+	let heights: Vec<f64> = (0..35_u32).map(|i| 1.0 + f64::from(i * 17 % 11) * 0.1).collect();
+	let knots: [&[f64]; 2] = [&creased, &quadratic];
+	solids.push((
+		"landscape",
+		landscape(3.0, [3, 2], knots, &heights),
+		landscape_volume(3.0, [3, 2], knots, &heights),
+	));
 	solids
 }

@@ -8,7 +8,7 @@ use crate::planar::{Loop, Node, Planar};
 use crate::revolved::Revolved;
 use crate::surface::{Plane, Surface};
 use crate::tessellate::Options;
-use crate::{FaceError, revolved, sphere, torus};
+use crate::{FaceError, freeform, revolved, sphere, torus};
 use robust::{Coord, orient2d};
 use spade::Triangulation;
 use std::collections::BTreeSet;
@@ -51,7 +51,9 @@ impl From<FaceError> for Failure {
 }
 
 pub(crate) fn triangulate(surface: &Surface, loops: &[Vec<BoundaryPoint>], options: &Options) -> Result<FaceMesh, Failure> {
-	for p in loops.iter().flatten() {
+	// Finding the closest point of a free-form surface is part of unrolling it.
+	let points = if matches!(surface, Surface::Nurbs(_)) { &[] } else { loops };
+	for p in points.iter().flatten() {
 		let distance = surface.distance(p.position);
 		if distance.is_nan() || distance > options.input_tolerance {
 			return Err(FaceError::BoundaryOffSurface { edge: p.edge, distance }.into());
@@ -68,6 +70,7 @@ pub(crate) fn triangulate(surface: &Surface, loops: &[Vec<BoundaryPoint>], optio
 		Surface::Cone(s) => revolved::triangulate(Revolved::cone(s), loops, options)?,
 		Surface::Sphere(s) => sphere::triangulate(s, loops, options)?,
 		Surface::Torus(s) => torus::triangulate(s, loops, options)?,
+		Surface::Nurbs(s) => freeform::triangulate(s, loops, options)?,
 	};
 	if mesh.triangles.is_empty() {
 		Err(FaceError::Degenerate.into())
@@ -162,14 +165,22 @@ pub(crate) fn with_holes(mut loops: Vec<Loop>) -> Result<Vec<Loop>, Failure> {
 	Ok(loops)
 }
 
+/// Whether a loop runs back along every one of its segments, like a seam.
+fn is_slit(l: &Loop) -> bool {
+	let segments: BTreeSet<_> = (0..l.len()).map(|i| (l[i].0.key(), l[(i + 1) % l.len()].0.key())).collect();
+	segments.iter().all(|&(a, b)| segments.contains(&(b, a)))
+}
+
+/// Twice the enclosed area; exactly zero for a slit.
 pub(crate) fn signed_area(l: &Loop) -> f64 {
 	let [ox, oy] = l[0].0.position();
-	(1..l.len().saturating_sub(1))
+	let area: f64 = (1..l.len().saturating_sub(1))
 		.map(|i| {
 			let ([ax, ay], [bx, by]) = (Node::position(&l[i].0), Node::position(&l[i + 1].0));
 			(ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
 		})
-		.sum()
+		.sum();
+	if area > 0.0 && is_slit(l) { 0.0 } else { area }
 }
 
 /// Exact point-in-polygon test. Points on the boundary count as outside.

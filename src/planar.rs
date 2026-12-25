@@ -33,8 +33,8 @@ impl Node {
 	}
 
 	/// Identifies one appearance of a vertex. The apex of a cone appears at many angles.
-	pub fn key(&self) -> (FaceVertex, [i32; 2], u64) {
-		(self.id, self.turn, self.base[0].to_bits())
+	pub fn key(&self) -> (FaceVertex, [i32; 2], [u64; 2]) {
+		(self.id, self.turn, self.base.map(f64::to_bits))
 	}
 
 	pub fn position(&self) -> [f64; 2] {
@@ -76,7 +76,7 @@ pub(crate) struct Planar {
 	/// For a constraint between vertices `a < b`: how often loops run from `a`
 	/// to `b` minus how often they run back, and the edges it came from.
 	constraints: BTreeMap<(usize, usize), (i32, Vec<usize>)>,
-	handles: BTreeMap<(FaceVertex, [i32; 2], u64), FixedVertexHandle>,
+	handles: BTreeMap<(FaceVertex, [i32; 2], [u64; 2]), FixedVertexHandle>,
 }
 
 impl Planar {

@@ -18,11 +18,18 @@ pub(crate) fn max_turn(radius: f64, options: &Options) -> f64 {
 
 /// Inner sample points from start to end; the end vertices are not included.
 ///
-/// Each `level` halves every segment of a curved edge once more. Returns
+/// Each `level` halves every segment once more. Returns
 /// `None` if the limits are exceeded.
-pub(crate) fn sample(edge: &Edge, options: &Options, level: u32) -> Option<Vec<Vec3>> {
+pub(crate) fn sample(edge: &Edge, [start, end]: [Vec3; 2], options: &Options, level: u32) -> Option<Vec<Vec3>> {
 	match &edge.curve {
-		Curve::Line => Some(Vec::new()),
+		Curve::Line => {
+			let count = 1_u32 << level;
+			Some(
+				(1..count)
+					.map(|i| (start + (end - start) * (f64::from(i) / f64::from(count))).canonical())
+					.collect(),
+			)
+		}
 		Curve::Arc(arc) => {
 			let count = (arc.sweep / max_turn(arc.radius, options)).ceil().max(1.0);
 			if count > MAX_SEGMENTS as f64 {
@@ -43,6 +50,17 @@ pub(crate) fn sample(edge: &Edge, options: &Options, level: u32) -> Option<Vec<V
 				}
 				// The last point belongs to the end vertex.
 				points.pop();
+				// A knot next to an end or to another knot makes a sample that only
+				// differs by rounding errors.
+				let near = |a: Vec3, b: Vec3| (a - b).length() <= options.chord_tolerance * 1e-4;
+				let mut last = start;
+				points.retain(|&p| {
+					let keep = !near(p, last) && !near(p, end);
+					if keep {
+						last = p;
+					}
+					keep
+				});
 				// A closed curve needs at least a triangle.
 				if edge.start != edge.end || points.len() >= 2 {
 					return Some(points);
@@ -148,7 +166,7 @@ mod tests {
 					curve: Curve::Nurbs(curve.clone()),
 				};
 				let mut line = vec![ends[0]];
-				line.extend(sample(&edge, &Options::new(tolerance), 0).unwrap());
+				line.extend(sample(&edge, ends, &Options::new(tolerance), 0).unwrap());
 				line.push(ends[1]);
 				// Walk along the curve and the polyline together.
 				let mut segment = 0;

@@ -1,9 +1,9 @@
-use crate::GeometryError;
-use crate::math::{Frame, MAX_COORDINATE, Vec3, cos, sin};
+use crate::math::{Frame, MAX_COORDINATE, Vec3, atan2, cos, sin};
+use crate::{GeometryError, NurbsSurface};
 use std::f64::consts::FRAC_PI_2;
 
 /// The surface that carries a face.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Surface {
 	/// An unbounded plane.
@@ -16,6 +16,8 @@ pub enum Surface {
 	Sphere(Sphere),
 	/// A torus without self-intersection.
 	Torus(Torus),
+	/// A rational B-spline surface.
+	Nurbs(NurbsSurface),
 }
 
 /// A plane through the origin of its frame; the normal is the Z axis.
@@ -25,6 +27,12 @@ pub struct Plane {
 }
 
 impl Plane {
+	/// The frame of the surface.
+	#[must_use]
+	pub fn frame(&self) -> &Frame {
+		&self.frame
+	}
+
 	/// Creates a plane.
 	#[must_use]
 	pub const fn new(frame: Frame) -> Self {
@@ -40,6 +48,18 @@ pub struct Cylinder {
 }
 
 impl Cylinder {
+	/// The radius.
+	#[must_use]
+	pub fn radius(&self) -> f64 {
+		self.radius
+	}
+
+	/// The frame of the surface.
+	#[must_use]
+	pub fn frame(&self) -> &Frame {
+		&self.frame
+	}
+
 	/// Creates a cylinder.
 	///
 	/// # Errors
@@ -65,6 +85,24 @@ pub struct Cone {
 }
 
 impl Cone {
+	/// The radius at the origin of the frame.
+	#[must_use]
+	pub fn radius(&self) -> f64 {
+		self.radius
+	}
+
+	/// The angle between the axis and the surface.
+	#[must_use]
+	pub fn half_angle(&self) -> f64 {
+		atan2(self.ruling[0], self.ruling[1])
+	}
+
+	/// The frame of the surface.
+	#[must_use]
+	pub fn frame(&self) -> &Frame {
+		&self.frame
+	}
+
 	/// Creates a cone from its radius at the origin of the frame, which may be
 	/// zero, and the angle between the axis and the surface.
 	///
@@ -93,6 +131,12 @@ pub struct Sphere {
 }
 
 impl Sphere {
+	/// The centre.
+	#[must_use]
+	pub fn center(&self) -> Vec3 {
+		self.center
+	}
+
 	/// Creates a sphere.
 	///
 	/// # Errors
@@ -104,6 +148,12 @@ impl Sphere {
 		} else {
 			Err(GeometryError::InvalidCenter)
 		}
+	}
+
+	/// The radius.
+	#[must_use]
+	pub fn radius(&self) -> f64 {
+		self.radius
 	}
 }
 
@@ -118,6 +168,12 @@ pub struct Torus {
 }
 
 impl Torus {
+	/// The frame of the surface.
+	#[must_use]
+	pub fn frame(&self) -> &Frame {
+		&self.frame
+	}
+
 	/// Creates a torus from the radius of the circle in the middle of the tube
 	/// and the radius of the tube.
 	///
@@ -132,6 +188,17 @@ impl Torus {
 		} else {
 			Err(GeometryError::InvalidRadius)
 		}
+	}
+	/// The radius of the circle in the middle of the tube.
+	#[must_use]
+	pub fn major_radius(&self) -> f64 {
+		self.major
+	}
+
+	/// The radius of the tube.
+	#[must_use]
+	pub fn minor_radius(&self) -> f64 {
+		self.minor
 	}
 }
 
@@ -163,6 +230,7 @@ impl Surface {
 				let behind = (-s.radius / sine - along).max(0.0);
 				(across * across + behind * behind).sqrt()
 			}
+			Self::Nurbs(s) => s.closest(p, None, 0.0).1,
 			Self::Torus(s) => {
 				let l = s.frame.to_local(p);
 				let r = (l.x * l.x + l.y * l.y).sqrt() - s.major;

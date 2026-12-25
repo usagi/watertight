@@ -160,6 +160,12 @@ impl Frame {
 		self.origin
 	}
 
+	/// Unit X axis.
+	#[must_use]
+	pub fn x(&self) -> Vec3 {
+		self.x
+	}
+
 	/// Unit Z axis.
 	#[must_use]
 	pub fn z(&self) -> Vec3 {

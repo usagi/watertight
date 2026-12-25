@@ -73,35 +73,11 @@ impl NurbsCurve {
 	/// # Errors
 	/// Fails if the sizes, knots, control points, weights or range are invalid.
 	pub fn new(degree: usize, knots: Vec<f64>, points: &[Vec3], weights: &[f64], range: [f64; 2]) -> Result<Self, GeometryError> {
-		let n = points.len();
-		if degree == 0 || degree > MAX_DEGREE || n <= degree || knots.len() != n + degree + 1 || !(weights.is_empty() || weights.len() == n)
-		{
-			return Err(GeometryError::InvalidNurbsSize);
-		}
-		if knots.iter().any(|k| !k.is_finite()) || knots.windows(2).any(|w| w[0] > w[1]) {
-			return Err(GeometryError::InvalidKnots);
-		}
-		let domain = [knots[degree], knots[n]];
-		if knots
-			.windows(degree + 1)
-			.any(|w| w[0].to_bits() == w[degree].to_bits() && w[0] > domain[0] && w[0] < domain[1])
-		{
-			return Err(GeometryError::InvalidKnots);
-		}
+		let domain = check_knots(degree, &knots, points.len())?;
 		if !(range[0] >= domain[0] && range[1] <= domain[1] && range[0] < range[1]) {
 			return Err(GeometryError::InvalidRange);
 		}
-		if points.iter().any(|p| !p.is_valid()) || weights.iter().any(|w| !(1e-30..=1e30).contains(w)) {
-			return Err(GeometryError::InvalidControlPoint);
-		}
-		let points = points
-			.iter()
-			.enumerate()
-			.map(|(i, p)| {
-				let w = weights.get(i).copied().unwrap_or(1.0);
-				[p.x * w, p.y * w, p.z * w, w]
-			})
-			.collect();
+		let points = homogeneous(points, weights)?;
 		Ok(Self {
 			degree,
 			knots,
@@ -112,34 +88,71 @@ impl NurbsCurve {
 
 	/// Splits the trimmed curve into Bézier segments, in order.
 	pub(crate) fn bezier_segments(&self) -> Vec<Vec<[f64; 4]>> {
-		let p = self.degree;
-		let [lo, hi] = self.range;
-		let mut breaks = vec![lo];
-		for &k in &self.knots {
-			if k > breaks[breaks.len() - 1] && k < hi {
-				breaks.push(k);
-			}
-		}
-		breaks.push(hi);
-		let (mut knots, mut points) = (self.knots.clone(), self.points.clone());
-		for &t in &breaks {
-			loop {
-				let below = knots.partition_point(|&k| k < t);
-				let after = knots.partition_point(|&k| k <= t);
-				if after - below >= p {
-					break;
-				}
-				insert_knot(&mut knots, &mut points, p, t, after - below);
-			}
-		}
-		breaks[..breaks.len() - 1]
-			.iter()
-			.map(|&t| {
-				let k = knots.partition_point(|&k| k <= t) - 1;
-				points[k - p..=k].to_vec()
-			})
-			.collect()
+		bezier_pieces(self.degree, &self.knots, &self.points, self.range).1
 	}
+}
+
+/// Splits a B-spline into Bézier pieces between two parameters. Also returns
+/// the parameters where they meet, including both ends.
+pub(crate) fn bezier_pieces(p: usize, knots: &[f64], points: &[[f64; 4]], [lo, hi]: [f64; 2]) -> (Vec<f64>, Vec<Vec<[f64; 4]>>) {
+	let mut breaks = vec![lo];
+	for &k in knots {
+		if k > breaks[breaks.len() - 1] && k < hi {
+			breaks.push(k);
+		}
+	}
+	breaks.push(hi);
+	let (mut knots, mut points) = (knots.to_vec(), points.to_vec());
+	for &t in &breaks {
+		loop {
+			let below = knots.partition_point(|&k| k < t);
+			let after = knots.partition_point(|&k| k <= t);
+			if after - below >= p {
+				break;
+			}
+			insert_knot(&mut knots, &mut points, p, t, after - below);
+		}
+	}
+	let pieces = breaks[..breaks.len() - 1].iter().map(|&t| {
+		let k = knots.partition_point(|&k| k <= t) - 1;
+		points[k - p..=k].to_vec()
+	});
+	let pieces = pieces.collect();
+	(breaks, pieces)
+}
+
+/// Checks the size and order of a knot vector for `n` control points, and
+/// returns the domain.
+pub(crate) fn check_knots(degree: usize, knots: &[f64], n: usize) -> Result<[f64; 2], GeometryError> {
+	if degree == 0 || degree > MAX_DEGREE || n <= degree || knots.len() != n + degree + 1 {
+		return Err(GeometryError::InvalidNurbsSize);
+	}
+	if knots.iter().any(|k| !k.is_finite()) || knots.windows(2).any(|w| w[0] > w[1]) {
+		return Err(GeometryError::InvalidKnots);
+	}
+	let domain = [knots[degree], knots[n]];
+	if knots
+		.windows(degree + 1)
+		.any(|w| w[0].to_bits() == w[degree].to_bits() && w[0] > domain[0] && w[0] < domain[1])
+	{
+		return Err(GeometryError::InvalidKnots);
+	}
+	Ok(domain)
+}
+
+/// Homogeneous control points; without weights all of them are one.
+pub(crate) fn homogeneous(points: &[Vec3], weights: &[f64]) -> Result<Vec<[f64; 4]>, GeometryError> {
+	if !(weights.is_empty() || weights.len() == points.len()) {
+		return Err(GeometryError::InvalidNurbsSize);
+	}
+	if points.iter().any(|p| !p.is_valid()) || weights.iter().any(|w| !(1e-30..=1e30).contains(w)) {
+		return Err(GeometryError::InvalidControlPoint);
+	}
+	let point = |(i, p): (usize, &Vec3)| {
+		let w = weights.get(i).copied().unwrap_or(1.0);
+		[p.x * w, p.y * w, p.z * w, w]
+	};
+	Ok(points.iter().enumerate().map(point).collect())
 }
 
 /// Boehm's algorithm for a knot that already occurs `multiplicity` times.
@@ -156,19 +169,27 @@ fn insert_knot(knots: &mut Vec<f64>, points: &mut Vec<[f64; 4]>, p: usize, t: f6
 	knots.insert(k + 1, t);
 }
 
-fn lerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+pub(crate) fn lerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
 	std::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * t)
 }
 
-/// Halves a Bézier segment with de Casteljau's algorithm.
+/// Halves a Bézier segment.
 pub(crate) fn split_bezier(points: &[[f64; 4]]) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+	split_bezier_at(points, 0.5)
+}
+
+/// Splits a Bézier segment with de Casteljau's algorithm.
+pub(crate) fn split_bezier_at(points: &[[f64; 4]], t: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
 	let n = points.len();
 	let mut row = points.to_vec();
 	let (mut left, mut right) = (Vec::with_capacity(n), Vec::with_capacity(n));
 	while let (Some(&first), Some(&last)) = (row.first(), row.last()) {
 		left.push(first);
 		right.push(last);
-		row = row.windows(2).map(|w| lerp(w[0], w[1], 0.5)).collect();
+		for i in 1..row.len() {
+			row[i - 1] = lerp(row[i - 1], row[i], t);
+		}
+		row.pop();
 	}
 	right.reverse();
 	(left, right)

@@ -8,6 +8,8 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 /// How often a problematic edge may be sampled more finely. Every level cuts the
 /// chord error to about a quarter; what still intersects then is a defect of the input.
 const MAX_LEVEL: u32 = 6;
+/// The same for straight edges, which start with a single segment.
+const MAX_LINE_LEVEL: u32 = 12;
 
 /// Accuracy of the tessellation. All lengths are in the units of the B-rep.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +67,17 @@ pub fn tessellate(brep: &Brep, options: &Options) -> Result<WatertightMesh, Erro
 	brep.validate(options.input_tolerance)?;
 
 	let accuracy = edge_options(brep, options);
+	// Straight edges need samples only where a free-form surface twists along them.
+	let mut limits: Vec<u32> = brep
+		.edges
+		.iter()
+		.map(|e| if e.curve == Curve::Line { 0 } else { MAX_LEVEL })
+		.collect();
+	for face in brep.faces.iter().filter(|f| matches!(f.surface, Surface::Nurbs(_))) {
+		for c in face.loops.iter().flatten().filter(|c| brep.edges[c.edge].curve == Curve::Line) {
+			limits[c.edge] = MAX_LINE_LEVEL;
+		}
+	}
 	let mut levels = vec![0; brep.edges.len()];
 	let mut samples = Vec::with_capacity(brep.edges.len());
 	for edge in 0..brep.edges.len() {
@@ -82,11 +95,7 @@ pub fn tessellate(brep: &Brep, options: &Options) -> Result<WatertightMesh, Erro
 				Err(Failure::Fatal(error)) => return Err(Error::Face { face: index, error }),
 				Err(Failure::Refine(edges, error)) => {
 					let before = refine.len();
-					refine.extend(
-						edges
-							.into_iter()
-							.filter(|&e| brep.edges[e].curve != Curve::Line && levels[e] < MAX_LEVEL),
-					);
+					refine.extend(edges.into_iter().filter(|&e| levels[e] < limits[e]));
 					if refine.len() == before && !face.loops.iter().flatten().any(|c| refine.contains(&c.edge)) {
 						return Err(Error::Face { face: index, error });
 					}
@@ -115,6 +124,7 @@ fn edge_options(brep: &Brep, options: &Options) -> Vec<Options> {
 		let (length, chord) = match &face.surface {
 			Surface::Sphere(_) => (FRAC_1_SQRT_2, options.chord_tolerance * 0.5),
 			Surface::Torus(s) => (0.5, torus::chord_tolerance(s, options) * 0.25),
+			Surface::Nurbs(_) => (0.5, options.chord_tolerance * 0.25),
 			Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) => continue,
 		};
 		for c in face.loops.iter().flatten() {
@@ -127,7 +137,8 @@ fn edge_options(brep: &Brep, options: &Options) -> Vec<Options> {
 }
 
 fn resample(brep: &Brep, accuracy: &[Options], edge: usize, level: u32) -> Result<Vec<Vec3>, Error> {
-	sample(&brep.edges[edge], &accuracy[edge], level).ok_or(Error::EdgeTooFine { edge })
+	let ends = [brep.edges[edge].start, brep.edges[edge].end].map(|v| brep.vertices[v]);
+	sample(&brep.edges[edge], ends, &accuracy[edge], level).ok_or(Error::EdgeTooFine { edge })
 }
 
 /// Edges between the same vertices must not collapse onto one chord.

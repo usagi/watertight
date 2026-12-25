@@ -66,7 +66,7 @@ pub enum TopologyError {
 		/// Uses against the edge.
 		backward: usize,
 	},
-	/// A loop is empty, or a face other than a whole sphere or torus has no loops.
+	/// A loop is empty, or a face on a surface that is not closed has no loops.
 	EmptyLoop {
 		/// Face index.
 		face: usize,

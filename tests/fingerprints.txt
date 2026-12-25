@@ -35,3 +35,8 @@ long-elbow 2317b9a4c8fae92c
 rounded 8819673fafa51217
 rounded-slice 9755330675501209
 pulley 339dbf5b9cfe054a
+nurbs-cone 76784d42bd7e682b
+nurbs-ball 50956837423be687
+nurbs-donut 8fbed6899c416761
+nurbs-pockets 3b65f56e8afbc066
+landscape 43212b5577c625f3

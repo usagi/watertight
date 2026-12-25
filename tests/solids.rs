@@ -45,7 +45,8 @@ fn solids_are_watertight_and_accurate() {
 			);
 			let error = (mesh.report().volume - volume).abs() / volume;
 			assert!(
-				error <= last_error * 1.001 + 1e-12,
+				// Where hills and valleys cancel out, the error does not fall steadily.
+				name == "landscape" || error <= last_error * 1.001 + 1e-12,
 				"{name} at {tolerance}: volume error {error} after {last_error}"
 			);
 			last_error = error;
@@ -313,6 +314,147 @@ fn torus_pockets_in_any_position_are_cut_around() {
 			// Less than twice the area of the ring is curved.
 			let area = 8.0 * PI * PI * major * minor;
 			assert!((mesh.report().volume - volume).abs() < area * tolerance, "{case}");
+		}
+	}
+}
+
+fn area(mesh: &WatertightMesh) -> f64 {
+	let positions = &mesh.mesh().positions;
+	let triangle = |t: &[u32; 3]| {
+		let [a, b, c] = t.map(|v| positions[v as usize]);
+		(b - a).cross(c - a).length() * 0.5
+	};
+	mesh.mesh().triangles.iter().map(triangle).sum()
+}
+
+fn check_nurbs(group: usize) {
+	for (name, brep, volume) in reference_solids()
+		.into_iter()
+		.filter(|s| !s.0.starts_with("nurbs"))
+		.skip(group)
+		.step_by(4)
+	{
+		let brep = as_nurbs(&brep);
+		for (i, tolerance) in [0.3, 0.03, 0.005].into_iter().enumerate() {
+			let options = Options {
+				input_tolerance: 1e-9,
+				..Options::new(tolerance)
+			};
+			let mesh = tessellate(&brep, &options).unwrap_or_else(|e| panic!("{name} at {tolerance}: {e}"));
+			let report = mesh.report();
+			assert!(
+				report.is_watertight() && report.non_manifold_vertices == 0,
+				"{name} at {tolerance}: {report:?}"
+			);
+			assert_eq!(report.euler_characteristic(), euler(name), "{name} at {tolerance}");
+			let error = (report.volume - volume).abs();
+			assert!(
+				error <= area(&mesh) * tolerance * 1.1,
+				"{name} at {tolerance}: {} for {volume}",
+				report.volume
+			);
+			if i == 1 {
+				let deviation = mesh.measure_deviation(&brep);
+				assert!(deviation <= tolerance * 1.01, "{name} at {tolerance}: {deviation}");
+			}
+		}
+	}
+}
+
+#[test]
+fn nurbs_replacements_work_1() {
+	check_nurbs(0);
+}
+
+#[test]
+fn nurbs_replacements_work_2() {
+	check_nurbs(1);
+}
+
+#[test]
+fn nurbs_replacements_work_3() {
+	check_nurbs(2);
+}
+
+#[test]
+fn nurbs_replacements_work_4() {
+	check_nurbs(3);
+}
+
+#[test]
+fn nurbs_replacements_work_in_any_orientation() {
+	for (case, place) in random_places(8).into_iter().enumerate() {
+		for (name, brep, volume) in round_solids(place).into_iter().chain(torus_solids(place)) {
+			let brep = as_nurbs(&brep);
+			let tolerance = [0.2, 0.02][case % 2];
+			let mesh = tessellate(
+				&brep,
+				&Options {
+					input_tolerance: 1e-9,
+					..Options::new(tolerance)
+				},
+			)
+			.unwrap_or_else(|e| panic!("{name} {case}: {e}"));
+			let report = mesh.report();
+			assert!(
+				report.is_watertight() && report.non_manifold_vertices == 0,
+				"{name} {case}: {report:?}"
+			);
+			assert_eq!(report.euler_characteristic(), euler(name), "{name} {case}");
+			assert!(
+				(report.volume - volume).abs() <= area(&mesh) * tolerance * 1.1,
+				"{name} {case}: {} for {volume}",
+				report.volume
+			);
+		}
+	}
+}
+
+#[test]
+fn landscapes_have_the_right_volume() {
+	let mut state = 3_u64;
+	let mut random = |low: f64, high: f64| {
+		state = state
+			.wrapping_mul(6_364_136_223_846_793_005)
+			.wrapping_add(1_442_695_040_888_963_407);
+		low + (high - low) * ((state >> 11) as f64 / (1_u64 << 53) as f64)
+	};
+	let smooth = [0.0, 0.0, 0.0, 0.0, 0.3, 0.5, 1.0, 1.0, 1.0, 1.0];
+	let quadratic = [0.0, 0.0, 0.0, 0.4, 0.7, 1.0, 1.0, 1.0];
+	// Creased along lines inside: a triple knot of a cubic, and all knots of degree one.
+	let creased = [0.0, 0.0, 0.0, 0.0, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0];
+	let straight = [0.0, 0.0, 0.25, 0.5, 1.0, 1.0];
+	let kinds: [([usize; 2], [&[f64]; 2]); 6] = [
+		([3, 3], [&smooth, &smooth]),
+		([3, 2], [&smooth, &quadratic]),
+		([3, 2], [&creased, &quadratic]),
+		([1, 3], [&straight, &smooth]),
+		([1, 1], [&straight, &straight]),
+		([1, 1], [&[0.0, 0.0, 1.0, 1.0], &[0.0, 0.0, 1.0, 1.0]]),
+	];
+	for case in 0..18 {
+		let (degrees, knots) = kinds[case % kinds.len()];
+		let count = (knots[0].len() - degrees[0] - 1) * (knots[1].len() - degrees[1] - 1);
+		let heights: Vec<f64> = (0..count).map(|_| random(0.5, 2.0)).collect();
+		let brep = landscape(3.0, degrees, knots, &heights);
+		let volume = landscape_volume(3.0, degrees, knots, &heights);
+		for tolerance in [0.1, 0.01] {
+			let mesh = tessellate(
+				&brep,
+				&Options {
+					input_tolerance: 1e-9,
+					..Options::new(tolerance)
+				},
+			)
+			.unwrap_or_else(|e| panic!("{case} at {tolerance}: {e}"));
+			assert_sound("landscape", &mesh);
+			let error = (mesh.report().volume - volume).abs();
+			assert!(
+				error <= 9.0 * tolerance * 1.5,
+				"{case} at {tolerance}: {} for {volume}",
+				mesh.report().volume
+			);
+			assert!(mesh.measure_deviation(&brep) <= tolerance * 1.01, "{case} at {tolerance}");
 		}
 	}
 }

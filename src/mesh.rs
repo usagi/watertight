@@ -1,5 +1,5 @@
 use crate::intersect::self_intersections;
-use crate::{Brep, Error, Vec3};
+use crate::{Brep, Error, Surface, Vec3};
 use std::collections::BTreeMap;
 
 /// An indexed triangle mesh without any guarantee.
@@ -213,13 +213,24 @@ impl WatertightMesh {
 	pub fn measure_deviation(&self, brep: &Brep) -> f64 {
 		const N: u32 = 6;
 		let mut largest: f64 = 0.0;
+		let mut place = None;
 		for (t, &face) in self.mesh.triangles.iter().zip(&self.faces) {
 			let surface = &brep.faces[face as usize].surface;
 			let [a, b, c] = t.map(|v| self.mesh.positions[v as usize]);
 			for i in 0..=N {
 				for j in 0..=N - i {
 					let weight = |k: u32| f64::from(k) / f64::from(N);
-					largest = largest.max(surface.distance(a * weight(i) + b * weight(j) + c * weight(N - i - j)));
+					let p = a * weight(i) + b * weight(j) + c * weight(N - i - j);
+					let distance = if let Surface::Nurbs(s) = surface {
+						// Anything close enough not to change the result will do, which
+						// saves searching the whole surface for every point.
+						let (at, distance) = s.closest(p, place, largest);
+						place = Some(at);
+						distance
+					} else {
+						surface.distance(p)
+					};
+					largest = largest.max(distance);
 				}
 			}
 		}

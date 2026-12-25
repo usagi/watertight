@@ -31,7 +31,7 @@ pub struct Face {
 	/// Whether the outward normal of the solid is opposite to the surface normal.
 	pub reversed: bool,
 	/// Boundary loops. Seen against the outward normal, the face lies to the left.
-	/// A whole sphere or torus needs no loops.
+	/// A whole closed surface needs no loops.
 	pub loops: Vec<Vec<Coedge>>,
 }
 
@@ -91,7 +91,9 @@ impl Brep {
 	fn validate_loops(&self) -> Result<(), TopologyError> {
 		let mut uses = vec![[0_usize; 2]; self.edges.len()];
 		for (face, f) in self.faces.iter().enumerate() {
-			if (f.loops.is_empty() && !matches!(f.surface, Surface::Sphere(_) | Surface::Torus(_))) || f.loops.iter().any(Vec::is_empty) {
+			if (f.loops.is_empty() && !matches!(f.surface, Surface::Sphere(_) | Surface::Torus(_) | Surface::Nurbs(_)))
+				|| f.loops.iter().any(Vec::is_empty)
+			{
 				return Err(TopologyError::EmptyLoop { face });
 			}
 			for l in &f.loops {

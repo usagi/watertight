@@ -92,7 +92,7 @@ pub(crate) fn cut_open(
 
 /// The nodes of a loop from `start` once around, without the closing node.
 fn walk(l: &Loop, winding: [i32; 2], start: Node) -> Loop {
-	let same = |n: &Node| (n.id, n.base[0].to_bits()) == (start.id, start.base[0].to_bits());
+	let same = |n: &Node| (n.id, n.base.map(f64::to_bits)) == (start.id, start.base.map(f64::to_bits));
 	let first = l.iter().position(|(n, _)| same(n)).unwrap_or(0);
 	let offset = [0, 1].map(|i| start.turn[i] - l[first].0.turn[i]);
 	(0..l.len())
