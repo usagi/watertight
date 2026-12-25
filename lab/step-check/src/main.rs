@@ -5,6 +5,9 @@
 //!
 //! The chord tolerance is the size of the solid times the environment variable
 //! `RELATIVE_TOLERANCE`, by default 0.001. `DEGREES` sets the angular tolerance.
+//! `SHOW` prints the boundary of the faces with these numbers, separated by commas,
+//! and with `x` also some triangles that cross. `SOLID` selects a solid by its number.
+//! `UNCHECKED=1` skips the search for self-intersections.
 
 mod convert;
 
@@ -36,7 +39,8 @@ fn main() {
 		if solids.is_empty() {
 			println!("{name}\t-\tno solid\t");
 		}
-		for (id, solid) in solids {
+		let only = std::env::var("SOLID").ok().and_then(|s| s.parse::<u64>().ok());
+		for (id, solid) in solids.into_iter().filter(|(id, _)| only.is_none_or(|o| o == *id)) {
 			let (result, details) = match solid {
 				Err(e) => ("unsupported".into(), e),
 				Ok((brep, tolerance)) => check(&brep, tolerance, obj.as_ref().map(|d| format!("{d}/{name}-{id}.obj"))),
@@ -76,7 +80,27 @@ fn check(brep: &Brep, tolerance: f64, obj: Option<String>) -> (String, String) {
 		angular_tolerance: setting("DEGREES").map_or(options.angular_tolerance, f64::to_radians),
 		..options
 	};
+	let options = Options {
+		check_self_intersection: setting("UNCHECKED").is_none(),
+		..options
+	};
 	let start = Instant::now();
+	if std::env::var("SHOW").is_ok_and(|s| s.contains('x'))
+		&& let Ok(m) = tessellate(
+			brep,
+			&Options {
+				check_self_intersection: false,
+				..options
+			},
+		) {
+		for t in m.mesh().self_intersections(2).into_iter().flatten() {
+			let corners = m.mesh().triangles[t as usize].map(|v| (v, m.mesh().positions[v as usize]));
+			eprintln!("triangle of face {}: {corners:?}", m.triangle_faces()[t as usize]);
+		}
+	}
+	for face in std::env::var("SHOW").unwrap_or_default().split(',').filter_map(|f| f.parse().ok()) {
+		show(brep, face);
+	}
 	let result = catch_unwind(|| tessellate(brep, &options));
 	let time = start.elapsed().as_secs_f64() * 1e3;
 	match result {
@@ -118,6 +142,27 @@ fn check(brep: &Brep, tolerance: f64, obj: Option<String>) -> (String, String) {
 					r.zero_area_triangles
 				),
 			)
+		}
+	}
+}
+
+/// Prints the surface and the boundary of a face.
+fn show(brep: &Brep, index: usize) {
+	let Some(face) = brep.faces.get(index) else { return };
+	let short = |text: String| text.chars().take(300).collect::<String>();
+	eprintln!("face {index}, reversed {}: {}", face.reversed, short(format!("{:?}", face.surface)));
+	for (i, l) in face.loops.iter().enumerate() {
+		for c in l {
+			let e = &brep.edges[c.edge];
+			let (from, to) = if c.reversed { (e.end, e.start) } else { (e.start, e.end) };
+			let curve = format!("{:?}", e.curve)
+				.chars()
+				.take_while(char::is_ascii_alphabetic)
+				.collect::<String>();
+			eprintln!(
+				"  loop {i} edge {} {curve} from {from} {:?} to {to} {:?}",
+				c.edge, brep.vertices[from], brep.vertices[to]
+			);
 		}
 	}
 }

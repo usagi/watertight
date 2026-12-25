@@ -215,7 +215,9 @@ impl File {
 				builder.shell(reference(void)?, false)?;
 			}
 		}
-		Ok(builder.brep)
+		let mut brep = builder.brep;
+		merge_vertices(&mut brep, self.size() * 1e-10);
+		Ok(brep)
 	}
 
 	fn surface(&self, id: u64) -> Result<Surface> {
@@ -246,14 +248,10 @@ impl File {
 			"SURFACE_OF_REVOLUTION" => {
 				let axis = self.follow(&p[2], "AXIS1_PLACEMENT")?.parameters;
 				let direction = self.triple(self.follow(&axis[2], "DIRECTION")?)?;
-				revolve(
-					self.point(&axis[1])?,
-					direction,
-					&self.spline_data(&self.views(reference(&p[1])?)?)?,
-				)?
+				revolve(self.point(&axis[1])?, direction, &self.profile(reference(&p[1])?)?)?
 			}
 			"SURFACE_OF_LINEAR_EXTRUSION" => {
-				let curve = self.spline_data(&self.views(reference(&p[1])?)?)?;
+				let curve = self.profile(reference(&p[1])?)?;
 				let direction = self.triple(self.follow(&self.follow(&p[2], "VECTOR")?.parameters[1], "DIRECTION")?)?;
 				// Long enough for every face.
 				let reach = direction * (self.size() / direction.length());
@@ -366,6 +364,26 @@ impl File {
 			}
 			_ => self.spline(&views, from, to, closed, forward),
 		}
+	}
+
+	/// The whole curve of a swept surface.
+	fn profile(&self, id: u64) -> Result<Spline> {
+		let views = self.views(id)?;
+		let (name, p) = (views[0].name, views[0].parameters);
+		let (frame, a, b) = match name {
+			"SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "TRIMMED_CURVE" => return self.profile(reference(&p[1])?),
+			"CIRCLE" => (self.frame(&p[1])?, number(&p[2])?, number(&p[2])?),
+			"ELLIPSE" => (self.frame(&p[1])?, number(&p[2])?, number(&p[3])?),
+			_ => return self.spline_data(&views),
+		};
+		let (knots, circle) = circle();
+		let points = circle.map(|(x, y, _)| world(&frame, a * x, b * y));
+		Ok(Spline {
+			degree: 2,
+			knots: knots.to_vec(),
+			points: points.to_vec(),
+			weights: circle.map(|c| c.2).to_vec(),
+		})
 	}
 
 	/// Degree, knots, control points and weights of a B-spline curve.
@@ -566,15 +584,58 @@ fn closest(evaluate: &dyn Fn(f64) -> Vec3, domain: [f64; 2], target: Vec3, side:
 }
 
 /// STEP cones have two halves. If a face lies on the one behind the apex, turns the cone around.
-fn other_half(surface: &Surface, p: Vec3) -> Result<Surface> {
-	let Surface::Cone(cone) = surface else { return Ok(surface.clone()) };
+fn right_half(surface: Surface, corners: &[Vec3]) -> Result<Surface> {
+	let Surface::Cone(cone) = &surface else { return Ok(surface) };
 	let (frame, slope) = (cone.frame(), cone.half_angle().tan());
-	if cone.radius() + (p - frame.origin()).dot(frame.z()) * slope >= 0.0 {
-		return Ok(surface.clone());
+	let radius = |p: &Vec3| cone.radius() + (*p - frame.origin()).dot(frame.z()) * slope;
+	// Corners at the apex say nothing, so the one farthest away decides.
+	let widest = corners.iter().map(radius).max_by(|a, b| a.abs().total_cmp(&b.abs()));
+	if widest.is_none_or(|r| r >= 0.0) {
+		return Ok(surface);
 	}
 	let apex = frame.origin() - frame.z() * (cone.radius() / slope);
 	let turned = Frame::new(apex, -frame.z(), frame.x()).and_then(|f| Cone::new(f, 0.0, cone.half_angle()));
 	turned.map(Surface::Cone).map_err(|e| e.to_string())
+}
+
+/// Some files repeat a vertex for every edge that ends there, or contain edges
+/// without length. Merges vertices that are closer than the tolerance.
+fn merge_vertices(brep: &mut Brep, tolerance: f64) {
+	let mut kept: Vec<Vec3> = Vec::new();
+	// Sorted along one axis, only close neighbours need a look.
+	let mut order: Vec<usize> = (0..brep.vertices.len()).collect();
+	order.sort_by(|&a, &b| brep.vertices[a].x.total_cmp(&brep.vertices[b].x));
+	let mut target = vec![0; brep.vertices.len()];
+	for v in order {
+		let p = brep.vertices[v];
+		let near = (0..kept.len())
+			.rev()
+			.take_while(|&k| p.x - kept[k].x <= tolerance)
+			.find(|&k| (p - kept[k]).length() <= tolerance);
+		target[v] = near.unwrap_or_else(|| {
+			kept.push(p);
+			kept.len() - 1
+		});
+	}
+	if kept.len() == brep.vertices.len() {
+		return;
+	}
+	brep.vertices = kept;
+	for e in &mut brep.edges {
+		(e.start, e.end) = (target[e.start], target[e.end]);
+	}
+	let empty = |e: &Edge| e.start == e.end && e.curve == Curve::Line;
+	let mut renumbered = Vec::new();
+	let mut count = 0;
+	for e in &brep.edges {
+		renumbered.push(count);
+		count += usize::from(!empty(e));
+	}
+	for l in brep.faces.iter_mut().flat_map(|f| &mut f.loops) {
+		l.retain(|c| !empty(&brep.edges[c.edge]));
+		l.iter_mut().for_each(|c| c.edge = renumbered[c.edge]);
+	}
+	brep.edges.retain(|e| !empty(e));
 }
 
 struct Builder<'a> {
@@ -655,12 +716,12 @@ impl Builder<'_> {
 			}
 			loops.push(coedges);
 		}
-		let first = loops
+		let corners: Vec<Vec3> = loops
 			.iter()
 			.flatten()
-			.next()
-			.map(|c| self.brep.vertices[self.brep.edges[c.edge].start]);
-		let surface = first.map_or(Ok(surface.clone()), |p| other_half(&surface, p))?;
+			.map(|c| self.brep.vertices[self.brep.edges[c.edge].start])
+			.collect();
+		let surface = right_half(surface, &corners)?;
 		self.brep.faces.push(Face {
 			surface,
 			reversed: flag(&v.parameters[3])? == reversed,

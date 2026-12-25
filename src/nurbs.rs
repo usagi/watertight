@@ -104,7 +104,34 @@ impl NurbsSurface {
 				.map(|b| if *b >= high { 1.0 } else { (b - low) / (high - low) })
 				.collect()
 		};
-		let breaks = [scale(&along), scale(across)];
+		let mut breaks = [scale(&along), scale(across)];
+		// Knots that differ by rounding errors often enclose patches without any extent,
+		// whose derivatives are meaningless. Their neighbours take their place.
+		for axis in 0..2 {
+			let mut i = 0;
+			while breaks[axis].len() > 2 && i + 1 < breaks[axis].len() {
+				let stride = breaks[1].len() - 1;
+				let index = |k: usize| if axis == 0 { k / stride } else { k % stride };
+				let narrow = breaks[axis][i + 1] - breaks[axis][i] <= 1e-7;
+				if !narrow
+					|| patches
+						.iter()
+						.enumerate()
+						.any(|(k, p)| index(k) == i && p.reach(axis) > 1e-6 * size)
+				{
+					i += 1;
+					continue;
+				}
+				let mut k = 0;
+				patches.retain(|_| {
+					k += 1;
+					index(k - 1) != i
+				});
+				// Keep both ends of the domain where they are.
+				let last = i + 2 == breaks[axis].len();
+				breaks[axis].remove(if last { i } else { i + 1 });
+			}
+		}
 		if breaks.iter().any(|b| b.windows(2).any(|w| w[0] >= w[1])) {
 			return Err(GeometryError::InvalidKnots);
 		}
@@ -286,6 +313,19 @@ impl Net {
 		[a, b, c, d]
 	}
 
+	/// How far the control points move in one direction.
+	fn reach(&self, direction: usize) -> f64 {
+		let start = |k: usize| {
+			if direction == 0 {
+				k % self.columns
+			} else {
+				k / self.columns * self.columns
+			}
+		};
+		let distance = |(k, &p): (usize, &[f64; 4])| (project(p) - project(self.points[start(k)])).length();
+		self.points.iter().enumerate().map(distance).fold(0.0, f64::max)
+	}
+
 	/// Both halves in one direction.
 	fn halves(&self, direction: usize) -> [Net; 2] {
 		self.split(direction, 0.5)
@@ -453,6 +493,27 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn patches_without_extent_are_merged() {
+		let line = [0.0, 0.0, 1.0, 1.0];
+		let knots = [0.0, 0.0, 0.0, 1e-9, 0.5, 1.0, 1.0, 1.0];
+		let surface = |x: [f64; 5]| {
+			let points: Vec<Vec3> = x.iter().flat_map(|&x| [0.0, 1.0].map(|y| Vec3::new(x, y, x * x))).collect();
+			(NurbsSurface::new([2, 1], [&knots, &line], &points, &[]).unwrap(), points)
+		};
+		let ends = |(s, points): &(NurbsSurface, Vec<Vec3>)| {
+			(s.jet([0.0, 0.0]).point - points[0]).length() + (s.jet([1.0, 1.0]).point - points[9]).length()
+		};
+		// The first patch is a mere rounding error.
+		let still = surface([0.0, 1e-9, 1.0, 2.0, 3.0]);
+		assert_eq!((&still.0.breaks[0], still.0.patches.len()), (&vec![0.0, 0.5, 1.0], 2));
+		assert!(ends(&still) < 1e-6);
+		// As narrow, but the surface crosses a real distance there.
+		let moving = surface([0.0, 1.0, 2.0, 3.0, 4.0]);
+		assert_eq!((moving.0.breaks[0].len(), moving.0.patches.len()), (4, 3));
+		assert!(ends(&moving) < 1e-12);
 	}
 
 	#[test]

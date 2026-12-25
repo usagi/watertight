@@ -460,6 +460,16 @@ fn landscapes_have_the_right_volume() {
 }
 
 #[test]
+fn free_form_edges_far_below_the_tolerance_match_arcs() {
+	// Both rims have to turn in equally small steps, however large the tolerance is.
+	for (radius, tolerance) in [(1.0, 5.0), (1.0, 9.0), (0.1, 1.0)] {
+		let (name, brep) = ("oblique", oblique_cylinder(radius, 20.0, 0.5));
+		let mesh = tessellate(&brep, &Options::new(tolerance)).unwrap_or_else(|e| panic!("{radius} at {tolerance}: {e}"));
+		assert_sound(name, &mesh);
+	}
+}
+
+#[test]
 fn thin_and_tiny_round_parts_work() {
 	for exponent in 1..=6 {
 		let small: f64 = (0..exponent).fold(1.0, |s, _| s * 0.1);

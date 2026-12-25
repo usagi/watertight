@@ -87,12 +87,15 @@ pub(crate) fn triangulate(surface: &NurbsSurface, loops: &[Vec<BoundaryPoint>], 
 	for l in loops {
 		let mut places = Vec::with_capacity(l.len());
 		let mut hint = None;
-		for p in l {
-			if let Some(i) = chart
-				.poles
-				.iter()
-				.position(|q| (q.position - p.position).length() <= options.input_tolerance)
-			{
+		for (k, p) in l.iter().enumerate() {
+			// Samples next to a pole may be within the tolerance too, but only the
+			// closest one is the vertex there.
+			let at_pole = |q: &Pole| {
+				let distance = |k: usize| (q.position - l[k % l.len()].position).length();
+				let here = distance(k);
+				here <= options.input_tolerance && here <= distance(k + l.len() - 1) && here < distance(k + 1)
+			};
+			if let Some(i) = chart.poles.iter().position(at_pole) {
 				places.push(Place::Pole(i));
 				continue;
 			}
@@ -672,7 +675,9 @@ impl periodic::Chart for FreeformChart<'_> {
 
 		// The direction matters for shading, and keeps triangles from folding over.
 		let extent = [du * self.extent[0], dv * self.extent[1]];
-		if extent[0].max(extent[1]) > self.reach * SKEW_LIMIT {
+		// Bends smaller than the tolerance are noise in many files.
+		let size = (b - a).length().max((c - b).length()).max((a - c).length());
+		if extent[0].max(extent[1]) > self.reach * SKEW_LIMIT && size > self.chord_tolerance * 0.1 {
 			let turned = |n: Vec3| n.dot(normal) < self.alignment.min(0.9);
 			let pairs = [(0, 1), (1, 2), (2, 0)]
 				.into_iter()

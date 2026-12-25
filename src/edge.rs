@@ -42,6 +42,12 @@ pub(crate) fn sample(edge: &Edge, [start, end]: [Vec3; 2], options: &Options, le
 		}
 		Curve::Nurbs(curve) => {
 			let segments = curve.bezier_segments();
+			// Samples closer than this are dropped below, which adds as much to the error.
+			let spacing = options.chord_tolerance * 0.1;
+			let options = &Options {
+				chord_tolerance: options.chord_tolerance - spacing,
+				..*options
+			};
 			let mut extra = level;
 			loop {
 				let mut points = Vec::new();
@@ -50,17 +56,15 @@ pub(crate) fn sample(edge: &Edge, [start, end]: [Vec3; 2], options: &Options, le
 				}
 				// The last point belongs to the end vertex.
 				points.pop();
-				// A knot next to an end or to another knot makes a sample that only
-				// differs by rounding errors.
-				let near = |a: Vec3, b: Vec3| (a - b).length() <= options.chord_tolerance * 1e-4;
-				let mut last = start;
-				points.retain(|&p| {
-					let keep = !near(p, last) && !near(p, end);
-					if keep {
-						last = p;
-					}
-					keep
-				});
+				// Where the vertices are uncertain, the curve may run past them and come
+				// back. But a closed curve may be that small as a whole.
+				let near = |p: &Vec3, v: Vec3| (*p - v).length() <= options.input_tolerance;
+				let first = points.iter().position(|p| !near(p, start)).unwrap_or(points.len());
+				let last = points.iter().rposition(|p| !near(p, end)).map_or(0, |i| i + 1);
+				if last >= first + 2 || (edge.start != edge.end && last >= first) {
+					points = points[first..last].to_vec();
+				}
+				points = drop_crowded(start, &points, end, spacing);
 				// A closed curve needs at least a triangle.
 				if edge.start != edge.end || points.len() >= 2 {
 					return Some(points);
@@ -69,6 +73,29 @@ pub(crate) fn sample(edge: &Edge, [start, end]: [Vec3; 2], options: &Options, le
 			}
 		}
 	}
+}
+
+/// Drops samples that coincide with the one before but for rounding errors, or are
+/// both closer than `spacing` to it and much closer than to the one behind. Knots that almost coincide, or almost coincide
+/// with an end, make such samples; all they do is force tiny triangles on the faces.
+fn drop_crowded(start: Vec3, points: &[Vec3], end: Vec3, spacing: f64) -> Vec<Vec3> {
+	let crowded = |distance: f64, other: f64| distance <= spacing * 1e-3 || (distance <= spacing && distance <= other * 0.1);
+	let mut kept: Vec<Vec3> = Vec::with_capacity(points.len());
+	for (i, &p) in points.iter().enumerate() {
+		let last = kept.last().copied().unwrap_or(start);
+		let next = points.get(i + 1).copied().unwrap_or(end);
+		if !crowded((p - last).length(), (next - p).length()) {
+			kept.push(p);
+		}
+	}
+	while let Some(&p) = kept.last() {
+		let before = kept.len().checked_sub(2).map_or(start, |i| kept[i]);
+		if !crowded((end - p).length(), (p - before).length()) {
+			break;
+		}
+		kept.pop();
+	}
+	kept
 }
 
 /// Appends the end point of every flat piece of a Bézier segment.
@@ -95,10 +122,12 @@ fn is_flat(points: &[[f64; 4]], options: &Options) -> bool {
 	if points.iter().any(|&p| segment_distance(p, a, b) > options.chord_tolerance) {
 		return false;
 	}
-	// Turns within a feature smaller than the tolerance are not worth resolving.
+	// Cusps and tiny hooks at the ends turn within any distance. Other small bends do
+	// count: circular arcs of any size are divided by their angle, and both may bound
+	// the same face.
 	let chord = b - a;
 	let extent = points.iter().map(|&p| (p - a).length()).fold(0.0, f64::max);
-	if extent <= options.chord_tolerance {
+	if extent <= options.chord_tolerance * 0.05 {
 		return true;
 	}
 	let limit = cos(options.angular_tolerance * 0.5) * chord.length();
@@ -185,6 +214,40 @@ mod tests {
 				assert_eq!(segment + 2, line.len());
 			}
 		}
+	}
+
+	#[test]
+	fn useless_samples_are_dropped() {
+		let at = |x: f64| Vec3::new(x, 0.0, 0.0);
+		let kept = |points: &[f64]| -> Vec<f64> {
+			drop_crowded(at(0.0), &points.iter().map(|&x| at(x)).collect::<Vec<_>>(), at(10.0), 0.1)
+				.iter()
+				.map(|p| p.x)
+				.collect()
+		};
+		// Next to an end, next to each other, and coinciding.
+		assert_eq!(kept(&[0.05, 5.0, 9.95]), [5.0]);
+		assert_eq!(kept(&[3.0, 3.05, 6.0]), [3.0, 6.0]);
+		assert_eq!(kept(&[3.0, 3.0, 3.00001, 3.0001]), [3.0]);
+		// Evenly small steps are meant.
+		assert_eq!(kept(&[9.8, 9.85, 9.9, 9.95]), [9.8, 9.85, 9.9, 9.95]);
+	}
+
+	#[test]
+	fn a_hook_behind_the_vertex_is_ignored() {
+		// The curve runs past its end by less than the input tolerance and comes back.
+		let points = [(0.0, 0.0), (5.0, 1.0), (10.004, 0.0), (10.0, 0.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
+		let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+		let edge = Edge {
+			start: 0,
+			end: 1,
+			curve: Curve::Nurbs(NurbsCurve::new(1, knots, &points, &[], [0.0, 3.0]).unwrap()),
+		};
+		let options = Options {
+			input_tolerance: 0.01,
+			..Options::new(0.02)
+		};
+		assert_eq!(sample(&edge, [points[0], points[3]], &options, 0).unwrap(), [points[1]]);
 	}
 
 	#[test]
