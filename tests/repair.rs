@@ -272,6 +272,101 @@ fn rebuilt_solids_keep_their_volume() {
 	}
 }
 
+/// Turns a mesh by angles that have nothing to do with the lattice.
+fn turned(mesh: &Mesh, random: &mut Random) -> Mesh {
+	let z = random.point(1.0);
+	let z = z * (1.0 / z.length());
+	let x = z.cross(random.point(1.0));
+	let x = x * (1.0 / x.length());
+	let y = z.cross(x);
+	let positions = mesh.positions.iter().map(|p| x * p.x + y * p.y + z * p.z).collect();
+	Mesh {
+		positions,
+		triangles: mesh.triangles.clone(),
+	}
+}
+
+#[test]
+fn sharp_edges_and_corners_are_kept() {
+	let mut random = Random(21);
+	let step = cubes(&[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]);
+	// On the edges where two cubes are flush, there are vertices, but no corners.
+	let is_corner = |p: Vec3| [p.x, p.y, p.z].iter().filter(|&&x| x == 0.0).count() != 2 || p.length() > 1.5;
+	let (mut corners, mut exact) = (0, 0);
+	for case in 0..12 {
+		// A step with concave edges as well.
+		let mesh = turned(&step, &mut random);
+		let rebuilt = remesh(&mesh, &RemeshOptions::new(0.11)).unwrap();
+		assert_sound("step", &rebuilt);
+		let error = (rebuilt.report().volume - 4.0).abs();
+		assert!(error < 1e-3, "{case}: {error}");
+		// Real corners of the step, in the order of its positions before turning.
+		for (p, _) in mesh.positions.iter().zip(&step.positions).filter(|(_, p)| is_corner(**p)) {
+			let nearest = rebuilt
+				.mesh()
+				.positions
+				.iter()
+				.map(|&q| (q - *p).length())
+				.fold(f64::INFINITY, f64::min);
+			assert!(nearest < 0.055, "{case}: {nearest}");
+			corners += 1;
+			exact += usize::from(nearest < 1e-9);
+		}
+	}
+	assert!(exact * 100 >= corners * 85, "{exact} of {corners}");
+}
+
+#[test]
+fn sharp_edges_do_not_make_tunnels() {
+	// The volume and the check for closed surfaces do not reveal those.
+	let mut random = Random(77);
+	for (name, mesh) in meshes(0.02) {
+		let expected = mesh.check().euler_characteristic();
+		for cell in [0.2, 0.174, 0.151, 0.132, 0.115, 0.1, 0.087, 0.075, 0.066, 0.057, 0.05, 0.043] {
+			let options = RemeshOptions {
+				check_self_intersection: false,
+				..RemeshOptions::new(cell)
+			};
+			let rebuilt = remesh(&turned(&mesh, &mut random), &options).unwrap();
+			assert_eq!(rebuilt.report().euler_characteristic(), expected, "{name} at {cell}");
+		}
+	}
+}
+
+#[test]
+fn walls_thinner_than_a_cell_are_kept() {
+	let mut random = Random(8);
+	for thickness in [0.05, 0.02] {
+		let mut plate = cubes(&[[0, 0, 0]]);
+		for p in &mut plate.positions {
+			p.z *= thickness;
+		}
+		let rebuilt = remesh(&turned(&plate, &mut random), &RemeshOptions::new(0.1)).unwrap();
+		assert_sound("plate", &rebuilt);
+		let ratio = rebuilt.report().volume / thickness;
+		assert!((ratio - 1.0).abs() < 0.05, "{thickness}: {ratio}");
+	}
+}
+
+#[test]
+fn crossing_solids_meet_in_sharp_edges() {
+	let mut random = Random(33);
+	for case in 0..8 {
+		// Two bars that form a cross; their common part is a unit cube.
+		let mut mesh = cubes(&[[-1, 0, 0], [0, 0, 0], [1, 0, 0]]);
+		let other = cubes(&[[0, -1, 0], [0, 0, 0], [0, 1, 0]]);
+		let first = mesh.positions.len() as u32;
+		// A bit lower and thinner, so that no sides are flush.
+		mesh.positions
+			.extend(other.positions.iter().map(|p| Vec3::new(0.1 + 0.8 * p.x, p.y, 0.1 + 0.8 * p.z)));
+		mesh.triangles.extend(other.triangles.iter().map(|t| t.map(|v| v + first)));
+		let rebuilt = remesh(&turned(&mesh, &mut random), &RemeshOptions::new(0.09)).unwrap();
+		assert_sound("cross", &rebuilt);
+		let error = (rebuilt.report().volume - (3.0 + 2.0 * 0.64)).abs();
+		assert!(error < 2e-3, "{case}: {error}");
+	}
+}
+
 #[test]
 fn overlapping_solids_are_united() {
 	let distance = 1.2;
@@ -319,15 +414,20 @@ fn large_holes_are_bridged() {
 	}
 }
 
-#[test]
-fn any_garbage_gives_a_sound_mesh_or_nothing() {
+/// Rebuilds every fourth of 60 random sets of triangles. The larger ones get larger
+/// cells, so that even more triangles cross within each of them.
+fn check_garbage(part: usize) {
 	let mut random = Random(9);
 	let mut rebuilt = 0;
 	for case in 0..60 {
 		let count = 3 + 2 * case;
 		let positions: Vec<Vec3> = (0..count).map(|_| random.point(1.0)).collect();
 		let triangles = (0..count * 3).map(|_| [0; 3].map(|_| random.below(count) as u32)).collect();
-		match remesh(&Mesh { positions, triangles }, &RemeshOptions::new(0.19)) {
+		if case % 4 != part {
+			continue;
+		}
+		let cell = if case < 30 { 0.19 } else { 0.38 };
+		match remesh(&Mesh { positions, triangles }, &RemeshOptions::new(cell)) {
 			Ok(mesh) => {
 				assert_sound("garbage", &mesh);
 				assert!(mesh.report().volume > 0.0);
@@ -336,7 +436,27 @@ fn any_garbage_gives_a_sound_mesh_or_nothing() {
 			Err(e) => assert_eq!(e, Error::Unrepaired(Unrepaired::Empty), "{case}"),
 		}
 	}
-	assert!(rebuilt > 40, "{rebuilt}");
+	assert!(rebuilt > 10, "{rebuilt}");
+}
+
+#[test]
+fn garbage_gives_a_sound_mesh_or_nothing_1() {
+	check_garbage(0);
+}
+
+#[test]
+fn garbage_gives_a_sound_mesh_or_nothing_2() {
+	check_garbage(1);
+}
+
+#[test]
+fn garbage_gives_a_sound_mesh_or_nothing_3() {
+	check_garbage(2);
+}
+
+#[test]
+fn garbage_gives_a_sound_mesh_or_nothing_4() {
+	check_garbage(3);
 }
 
 /// Unit cubes at whole positions, without the sides that two of them share.

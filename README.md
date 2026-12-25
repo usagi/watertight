@@ -32,7 +32,7 @@ Triangle meshes from other sources can be made watertight in two ways:
 | Shape | Kept, except where something is wrong | Rebuilt from small cells |
 | Handles | Unshared vertices, narrow gaps, holes, flipped, doubled and empty triangles | Anything, including crossing parts and large holes |
 | Can fail | Yes, with the kind and the place of the defect | Only if nothing encloses a volume, or the cells are too small |
-| Loses | Details smaller than the tolerance | Sharp edges, and details smaller than a cell |
+| Loses | Details smaller than the tolerance | Some corners, by up to about half a cell, and most details smaller than a cell |
 
 ```rust,ignore
 let fixed = watertight::repair(&mesh, &watertight::RepairOptions::new(1e-6))?;

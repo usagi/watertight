@@ -2,7 +2,7 @@
 
 use crate::Mesh;
 use crate::intersect::{Bounds, Tree};
-use crate::math::{Vec3, atan2};
+use crate::math::{Vec3, atan2, segment_distance};
 use std::f64::consts::PI;
 
 /// A group of triangles is replaced by a single dipole beyond this many radii.
@@ -99,16 +99,68 @@ impl Field {
 		self.winding(q).abs() > 0.5
 	}
 
-	/// Where a segment passes through triangles, as sorted fractions of its length.
-	pub fn crossings(&self, a: Vec3, b: Vec3) -> Vec<f64> {
+	/// Where a segment passes through triangles, as sorted fractions of its length,
+	/// and the numbers of the triangles.
+	pub fn crossings(&self, a: Vec3, b: Vec3) -> Vec<(f64, u32)> {
 		let mut found = Vec::new();
 		self.tree.query(&Bounds::of_points(&[a, b]), |i| {
 			if let Some(t) = crossing(a, b - a, &self.triangles[i as usize]) {
-				found.push(t);
+				found.push((t, i));
 			}
 		});
-		found.sort_unstable_by(f64::total_cmp);
+		found.sort_unstable_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
 		found
+	}
+
+	/// The direction in which a triangle faces, unless it has no area.
+	pub fn normal(&self, triangle: u32) -> Option<Vec3> {
+		let [a, b, c] = self.triangles[triangle as usize];
+		let normal = (b - a).cross(c - a);
+		let length = normal.length();
+		(length > 0.0).then(|| normal * (1.0 / length))
+	}
+
+	/// The planes of the triangles that pass through a flat side, each of them once and
+	/// with a point where it meets the plane of the side.
+	pub fn planes_through(&self, side: &Triangle, smooth: f64) -> Vec<(Vec3, Vec3)> {
+		let normal = (side[1] - side[0]).cross(side[2] - side[0]);
+		let near = (side[1] - side[0]).length() * 1e-3;
+		let mut planes: Vec<(Vec3, Vec3)> = Vec::new();
+		self.tree.query(&Bounds::of(side), |i| {
+			let t = &self.triangles[i as usize];
+			let heights = t.map(|p| (p - side[0]).dot(normal));
+			let crossed = [(0, 1), (1, 2), (2, 0)]
+				.into_iter()
+				.find(|&(j, k)| (heights[j] < 0.0) != (heights[k] < 0.0));
+			let (Some((j, k)), Some(n)) = (crossed, self.normal(i)) else {
+				return;
+			};
+			let point = t[j] + (t[k] - t[j]) * (heights[j] / (heights[j] - heights[k]));
+			let is_new = |(p, m): &(Vec3, Vec3)| m.dot(n).abs() < smooth || (point - *p).dot(n).abs() > near;
+			if planes.iter().all(is_new) {
+				planes.push((point, n));
+			}
+		});
+		planes
+	}
+
+	/// Whether any triangle is within a distance of a point.
+	pub fn is_near(&self, p: Vec3, distance: f64) -> bool {
+		let mut found = false;
+		self.tree.query(&Bounds::of_points(&[p]).grown(distance), |i| {
+			found = found || self.is_near_triangle(p, distance, i);
+		});
+		found
+	}
+
+	fn is_near_triangle(&self, p: Vec3, distance: f64, triangle: u32) -> bool {
+		let t = self.triangles[triangle as usize];
+		let sides = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+		if sides.iter().any(|&(a, b)| segment_distance(p, a, b) <= distance) {
+			return true;
+		}
+		self.normal(triangle)
+			.is_some_and(|n| (p - t[0]).dot(n).abs() <= distance && sides.iter().all(|&(a, b)| (b - a).cross(p - a).dot(n) >= 0.0))
 	}
 }
 
@@ -196,7 +248,7 @@ mod tests {
 		let mesh = cube();
 		let field = Field::new(&mesh, mesh.triangles.iter().copied());
 		let found = field.crossings(Vec3::new(-1.0, 0.3, 0.6), Vec3::new(3.0, 0.3, 0.6));
-		assert_eq!(found, [0.25, 0.5]);
-		assert_eq!(field.crossings(Vec3::new(-1.0, 1.3, 0.6), Vec3::new(3.0, 1.3, 0.6)), [0.0; 0]);
+		assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [0.25, 0.5]);
+		assert_eq!(field.crossings(Vec3::new(-1.0, 1.3, 0.6), Vec3::new(3.0, 1.3, 0.6)), []);
 	}
 }
