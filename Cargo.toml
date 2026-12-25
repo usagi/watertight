@@ -1,13 +1,13 @@
 [package]
 name = "watertight"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 authors = ["usagi / USAGI.NETWORK"]
-description = "Deterministic watertight tessellation of boundary representations (B-rep) into closed triangle meshes"
+description = "Deterministic watertight triangle meshes: tessellation of boundary representations (B-rep) and repair of broken meshes"
 license = "MIT"
 repository = "https://github.com/usagi/watertight"
-keywords = ["watertight", "mesh", "tessellation", "brep", "cad"]
+keywords = ["watertight", "mesh", "repair", "tessellation", "cad"]
 categories = ["graphics", "mathematics", "algorithms"]
 exclude = [".github", ".editorconfig", ".gitattributes"]
 

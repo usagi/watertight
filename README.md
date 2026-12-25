@@ -1,6 +1,6 @@
 # watertight
 
-Deterministic, watertight tessellation of boundary representations (B-rep) in pure Rust.
+Deterministic, watertight triangle meshes in pure Rust: tessellation of boundary representations (B-rep), and repair of broken meshes.
 
 > **Status:** early release. It favours correctness over speed, and the API may change between 0.x versions.
 
