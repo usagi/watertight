@@ -44,6 +44,16 @@ Triangles that share edges are made to agree about which side is the outside. Fo
 
 Repairs are never silent: `repair` returns a list of its changes, and an unchanged mesh keeps its exact values.
 
+## Fewer triangles
+
+`simplify` removes triangles that the shape does not need. That is most useful after `remesh`, which covers even flat sides with small triangles:
+
+```rust,ignore
+let simpler = watertight::simplify(&rebuilt, &watertight::SimplifyOptions::new(0.001))?;
+```
+
+No point of either surface is farther from the other one than the tolerance. The result stays closed, keeps its topology, and does not start to touch itself, even where walls are thinner than the tolerance. The remaining vertices keep their exact positions.
+
 ## What is guaranteed
 
 - **Closed topology:** every mesh edge is used by exactly two triangles, in opposite directions. Otherwise you get an error, never a partial or silently repaired mesh.

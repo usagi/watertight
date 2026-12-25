@@ -5,7 +5,8 @@ mod common;
 use common::*;
 use std::f64::consts::PI;
 use watertight::{
-	Changes, Error, Mesh, Options, RemeshOptions, RepairOptions, Unrepaired, Vec3, WatertightMesh, remesh, repair, tessellate,
+	Changes, Error, Mesh, Options, RemeshOptions, RepairOptions, SimplifyOptions, Unrepaired, Vec3, WatertightMesh, remesh, repair,
+	simplify, tessellate,
 };
 
 struct Random(u64);
@@ -568,6 +569,126 @@ fn unusable_sizes_are_refused() {
 	assert_eq!(remesh(&mesh, &RemeshOptions::new(50.0)), Err(Error::Unrepaired(Unrepaired::Empty)));
 }
 
+/// The largest distance of points all over the first surface from the second one, or
+/// the allowed one if none is larger.
+fn distance(from: &Mesh, to: &Mesh, allowed: f64) -> f64 {
+	let corners = |m: &Mesh| -> Vec<[Vec3; 3]> { m.triangles.iter().map(|t| t.map(|v| m.positions[v as usize])).collect() };
+	let targets = corners(to);
+	let segment = |p: Vec3, a: Vec3, b: Vec3| {
+		let t = ((p - a).dot(b - a) / (b - a).dot(b - a)).clamp(0.0, 1.0);
+		(p - a - (b - a) * t).length()
+	};
+	let to_triangle = |p: Vec3, &[a, b, c]: &[Vec3; 3]| {
+		let n = (b - a).cross(c - a);
+		let sides = [(a, b), (b, c), (c, a)];
+		if sides.iter().all(|&(a, b)| (b - a).cross(p - a).dot(n) >= 0.0) {
+			return (p - a).dot(n).abs() / n.length();
+		}
+		sides.iter().map(|&(a, b)| segment(p, a, b)).fold(f64::INFINITY, f64::min)
+	};
+	let mut largest = allowed;
+	let mut last = 0;
+	for [a, b, c] in corners(from) {
+		for (u, v) in [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5), (0.33, 0.33), (0.2, 0.7), (0.7, 0.1)] {
+			let p = a + (b - a) * u + (c - a) * v;
+			// Points that do not change the result need no exact distance.
+			let mut nearest = f64::INFINITY;
+			for i in std::iter::once(last).chain(0..targets.len()) {
+				nearest = nearest.min(to_triangle(p, &targets[i]));
+				if nearest <= largest {
+					last = i;
+					break;
+				}
+			}
+			largest = largest.max(nearest);
+		}
+	}
+	largest
+}
+
+#[test]
+fn simpler_meshes_stay_within_the_tolerance() {
+	for (name, mesh) in meshes(0.01) {
+		let rebuilt = remesh(&mesh, &RemeshOptions::new(0.2)).unwrap();
+		let mut last = rebuilt.report().triangles;
+		for tolerance in [0.0, 1e-3, 1e-2, 5e-2] {
+			let simpler = simplify(&rebuilt, &SimplifyOptions::new(tolerance)).unwrap();
+			assert_sound(name, &simpler);
+			let (before, after) = (rebuilt.report(), simpler.report());
+			assert_eq!(before.euler_characteristic(), after.euler_characteristic(), "{name}");
+			assert!(after.triangles <= last, "{name}: {} after {last}", after.triangles);
+			last = after.triangles;
+			let allowed = tolerance + 1e-12;
+			let there = distance(rebuilt.mesh(), simpler.mesh(), allowed);
+			let back = distance(simpler.mesh(), rebuilt.mesh(), allowed);
+			assert!(there.max(back) <= allowed, "{name} at {tolerance}: {there}, {back}");
+			// No new positions.
+			assert!(simpler.mesh().positions.iter().all(|p| rebuilt.mesh().positions.contains(p)));
+		}
+		assert!(
+			last * 5 < rebuilt.report().triangles,
+			"{name}: {last} of {}",
+			rebuilt.report().triangles
+		);
+	}
+}
+
+#[test]
+fn flat_sides_need_few_triangles() {
+	let mut random = Random(3);
+	let block = turned(&cubes(&[[0, 0, 0]]), &mut random);
+	let rebuilt = remesh(&block, &RemeshOptions::new(0.05)).unwrap();
+	let simpler = simplify(&rebuilt, &SimplifyOptions::new(1e-3)).unwrap();
+	assert!(rebuilt.report().triangles > 10_000);
+	assert!(simpler.report().triangles < 200, "{}", simpler.report().triangles);
+}
+
+#[test]
+fn close_shells_do_not_cross_when_simplified() {
+	// The wall is far thinner than the tolerance, so only the exact check keeps the
+	// inner and the outer shell apart.
+	let outer = tessellate(&ball(HOME, 1.0).0, &Options::new(0.002)).unwrap().into_mesh();
+	let mut mesh = outer.clone();
+	let first = mesh.positions.len() as u32;
+	mesh.positions.extend(outer.positions.iter().map(|&p| p * 0.99));
+	mesh.triangles
+		.extend(outer.triangles.iter().map(|t| [t[0] + first, t[2] + first, t[1] + first]));
+	let shell = repair(&mesh, &RepairOptions::new(0.0)).unwrap().mesh;
+	let simpler = simplify(&shell, &SimplifyOptions::new(0.1)).unwrap();
+	assert_sound("shell", &simpler);
+	assert_eq!(simpler.report().euler_characteristic(), 4);
+	assert!(simpler.report().triangles * 2 < shell.report().triangles);
+}
+
+#[test]
+fn faces_keep_their_borders() {
+	for (name, brep, _) in reference_solids()
+		.into_iter()
+		.filter(|s| ["drilled", "pockets", "pulley"].contains(&s.0))
+	{
+		let mesh = tessellate(&brep, &Options::new(0.0001)).unwrap();
+		let simpler = simplify(&mesh, &SimplifyOptions::new(0.01)).unwrap();
+		assert_sound(name, &simpler);
+		assert_eq!(simpler.triangle_faces().len(), simpler.report().triangles);
+		let (before, after) = (mesh.report().triangles, simpler.report().triangles);
+		assert!(after * 3 < before * 2, "{name}: {after} of {before}");
+		// Every triangle still lies on the surface of its face.
+		let deviation = simpler.measure_deviation(&brep);
+		assert!(deviation <= 0.0101, "{name}: {deviation}");
+	}
+}
+
+#[test]
+fn unusable_tolerances_are_refused() {
+	let mesh = remesh(&cubes(&[[0, 0, 0]]), &RemeshOptions::new(0.3)).unwrap();
+	for tolerance in [-1.0, f64::NAN, f64::INFINITY] {
+		assert!(matches!(
+			simplify(&mesh, &SimplifyOptions::new(tolerance)),
+			Err(Error::InvalidOptions(_))
+		));
+	}
+}
+
 #[test]
 fn fingerprints_match_on_every_platform() {
 	let mut random = Random(4);
@@ -578,7 +699,12 @@ fn fingerprints_match_on_every_platform() {
 		let repaired =
 			repair(&broken, &RepairOptions::new(1e-9)).map_or_else(|e| e.to_string(), |r| format!("{:016x}", r.mesh.mesh().fingerprint()));
 		let rebuilt = remesh(&broken, &RemeshOptions::new(0.08)).unwrap();
-		actual.push(format!("{name} {repaired} {:016x}", rebuilt.mesh().fingerprint()));
+		let simpler = simplify(&rebuilt, &SimplifyOptions::new(1e-3)).unwrap();
+		actual.push(format!(
+			"{name} {repaired} {:016x} {:016x}",
+			rebuilt.mesh().fingerprint(),
+			simpler.mesh().fingerprint()
+		));
 	}
 	let expected = include_str!("repair-fingerprints.txt");
 	assert_eq!(actual.join("\n"), expected.trim_end(), "\nactual:\n{}\n", actual.join("\n"));

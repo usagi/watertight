@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 type Triangle = [Vec3; 3];
 
 /// Whether two triangles of a mesh touch outside the vertices they share.
-fn collide(mesh: &Mesh, s: [u32; 3], t: [u32; 3]) -> bool {
+pub(crate) fn collide(mesh: &Mesh, s: [u32; 3], t: [u32; 3]) -> bool {
 	let at = |v: u32| mesh.positions[v as usize];
 	let shared = s.iter().filter(|v| t.contains(v)).count();
 	let (a, b) = (s.map(at), t.map(at));
@@ -134,7 +134,8 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
-	const EMPTY: Self = Self {
+	/// Overlaps nothing.
+	pub const EMPTY: Self = Self {
 		low: [f64::INFINITY; 3],
 		high: [f64::NEG_INFINITY; 3],
 	};
@@ -159,7 +160,7 @@ impl Bounds {
 		}
 	}
 
-	fn union(&self, o: &Self) -> Self {
+	pub fn union(&self, o: &Self) -> Self {
 		Self {
 			low: std::array::from_fn(|i| self.low[i].min(o.low[i])),
 			high: std::array::from_fn(|i| self.high[i].max(o.high[i])),
@@ -226,6 +227,25 @@ impl Tree {
 				stack.push((2 * node + 2, middle, end));
 				stack.push((2 * node + 1, start, middle));
 			}
+		}
+	}
+
+	/// Changes the box of the item at a place, as counted by `items`.
+	pub fn replace(&mut self, place: usize, bounds: &Bounds) {
+		self.items[place].1 = *bounds;
+		let (mut node, mut start, mut end) = (0, 0, self.items.len());
+		while !self.is_leaf(node) {
+			let middle = start + (end - start) / 2;
+			(node, start, end) = if place < middle {
+				(2 * node + 1, start, middle)
+			} else {
+				(2 * node + 2, middle, end)
+			};
+		}
+		self.nodes[node] = self.items[start..end].iter().fold(Bounds::EMPTY, |b, (_, i)| b.union(i));
+		while node > 0 {
+			node = (node - 1) / 2;
+			self.nodes[node] = self.nodes[2 * node + 1].union(&self.nodes[2 * node + 2]);
 		}
 	}
 
