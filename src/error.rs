@@ -60,7 +60,7 @@ pub enum TopologyError {
 		/// Uses against the edge.
 		backward: usize,
 	},
-	/// A face has no loops, or one of its loops is empty.
+	/// A loop is empty, or a face other than a whole sphere has no loops.
 	EmptyLoop {
 		/// Face index.
 		face: usize,
@@ -124,6 +124,10 @@ pub enum GeometryError {
 	InvalidFrame,
 	/// The radius is not a positive finite number.
 	InvalidRadius,
+	/// The half angle of a cone does not lie strictly between 0 and π/2.
+	InvalidAngle,
+	/// The centre is not finite or too large.
+	InvalidCenter,
 	/// The parameter range is empty, not finite or outside the domain.
 	InvalidRange,
 	/// The number of knots, control points or weights does not match.
@@ -192,6 +196,8 @@ impl fmt::Display for GeometryError {
 		f.write_str(match self {
 			Self::InvalidFrame => "invalid frame axes",
 			Self::InvalidRadius => "the radius must be positive and finite",
+			Self::InvalidAngle => "the half angle must lie between 0 and π/2",
+			Self::InvalidCenter => "invalid centre",
 			Self::InvalidRange => "invalid parameter range",
 			Self::InvalidNurbsSize => "mismatched numbers of knots, control points or weights",
 			Self::InvalidKnots => "invalid knot vector",

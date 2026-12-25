@@ -25,15 +25,18 @@ assert!(mesh.report().is_watertight());
 ## What is not
 
 - **Self-intersection is not checked yet.** Closed topology does not rule it out.
+- Walls thinner than the tolerance can collapse. If both sides get the same triangles, the solid is refused; use a finer tolerance.
 - Open shells, non-manifold solids and inconsistent input are refused, not repaired.
 
 ## Supported geometry
 
 | Curves | Surfaces |
 | --- | --- |
-| Line, circular arc, NURBS | Plane, circular cylinder |
+| Line, circular arc, NURBS | Plane, circular cylinder, circular cone, sphere |
 
-Cones, spheres, tori and NURBS surfaces are planned next.
+The tip of a cone and the poles of a sphere need no vertices, loops or seams, but may have them. A face without loops covers a whole sphere.
+
+Tori and NURBS surfaces are planned next.
 
 ## Example
 

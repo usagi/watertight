@@ -1,9 +1,9 @@
 use crate::curve::Curve;
 use crate::edge::sample;
 use crate::face::{BoundaryPoint, FaceMesh, FaceVertex, Failure, triangulate};
-use crate::{Brep, Coedge, Error, Face, Mesh, TopologyError, Vec3, WatertightMesh};
+use crate::{Brep, Coedge, Error, Face, Mesh, Surface, TopologyError, Vec3, WatertightMesh};
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 /// How often a problematic edge may be sampled more finely. Every level cuts the
 /// chord error to about a quarter; what still intersects then is a defect of the input.
@@ -60,12 +60,13 @@ pub fn tessellate(brep: &Brep, options: &Options) -> Result<WatertightMesh, Erro
 	options.validate()?;
 	brep.validate(options.input_tolerance)?;
 
+	let accuracy = edge_options(brep, options);
 	let mut levels = vec![0; brep.edges.len()];
 	let mut samples = Vec::with_capacity(brep.edges.len());
 	for edge in 0..brep.edges.len() {
-		samples.push(resample(brep, options, edge, 0)?);
+		samples.push(resample(brep, &accuracy, edge, 0)?);
 	}
-	separate_parallel_edges(brep, options, &mut levels, &mut samples)?;
+	separate_parallel_edges(brep, &accuracy, &mut levels, &mut samples)?;
 
 	loop {
 		let ids = SampleIds::new(brep, &samples)?;
@@ -93,17 +94,33 @@ pub fn tessellate(brep: &Brep, options: &Options) -> Result<WatertightMesh, Erro
 		}
 		for &edge in &refine {
 			levels[edge] += 1;
-			samples[edge] = resample(brep, options, edge, levels[edge])?;
+			samples[edge] = resample(brep, &accuracy, edge, levels[edge])?;
 		}
 	}
 }
 
-fn resample(brep: &Brep, options: &Options, edge: usize, level: u32) -> Result<Vec<Vec3>, Error> {
-	sample(&brep.edges[edge], options, level).ok_or(Error::EdgeTooFine { edge })
+/// The accuracy to sample every edge with.
+///
+/// Triangles on a sphere need vertices inside the face. If the boundary used up
+/// the whole tolerance, some of them would have to lie right next to it, which
+/// bends the rim. Segments shorter by a factor of √2 leave enough room.
+fn edge_options(brep: &Brep, options: &Options) -> Vec<Options> {
+	let mut accuracy = vec![*options; brep.edges.len()];
+	for face in brep.faces.iter().filter(|f| matches!(f.surface, Surface::Sphere(_))) {
+		for c in face.loops.iter().flatten() {
+			accuracy[c.edge].chord_tolerance = options.chord_tolerance * 0.5;
+			accuracy[c.edge].angular_tolerance = options.angular_tolerance * FRAC_1_SQRT_2;
+		}
+	}
+	accuracy
+}
+
+fn resample(brep: &Brep, accuracy: &[Options], edge: usize, level: u32) -> Result<Vec<Vec3>, Error> {
+	sample(&brep.edges[edge], &accuracy[edge], level).ok_or(Error::EdgeTooFine { edge })
 }
 
 /// Edges between the same vertices must not collapse onto one chord.
-fn separate_parallel_edges(brep: &Brep, options: &Options, levels: &mut [u32], samples: &mut [Vec<Vec3>]) -> Result<(), Error> {
+fn separate_parallel_edges(brep: &Brep, accuracy: &[Options], levels: &mut [u32], samples: &mut [Vec<Vec3>]) -> Result<(), Error> {
 	let mut chords: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
 	for (index, edge) in brep.edges.iter().enumerate() {
 		if samples[index].is_empty() {
@@ -122,7 +139,7 @@ fn separate_parallel_edges(brep: &Brep, options: &Options, levels: &mut [u32], s
 				}
 			} else {
 				levels[edge] = 1;
-				samples[edge] = resample(brep, options, edge, 1)?;
+				samples[edge] = resample(brep, accuracy, edge, 1)?;
 			}
 		}
 	}

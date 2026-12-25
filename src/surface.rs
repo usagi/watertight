@@ -1,5 +1,6 @@
 use crate::GeometryError;
-use crate::math::{Frame, MAX_COORDINATE, Vec3};
+use crate::math::{Frame, MAX_COORDINATE, Vec3, cos, sin};
+use std::f64::consts::FRAC_PI_2;
 
 /// The surface that carries a face.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -9,6 +10,10 @@ pub enum Surface {
 	Plane(Plane),
 	/// An unbounded circular cylinder.
 	Cylinder(Cylinder),
+	/// One half of an unbounded circular cone.
+	Cone(Cone),
+	/// A sphere.
+	Sphere(Sphere),
 }
 
 /// A plane through the origin of its frame; the normal is the Z axis.
@@ -43,6 +48,63 @@ impl Cylinder {
 	}
 }
 
+/// A cone around the Z axis of its frame that widens towards +Z; the normal
+/// points away from the axis.
+///
+/// Only the half that contains the origin of the frame belongs to the surface.
+/// If the loops of a face do not separate the face from the apex, the apex is
+/// part of the face. It needs no vertex or loop of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cone {
+	pub(crate) frame: Frame,
+	pub(crate) radius: f64,
+	/// Sine and cosine of the half angle.
+	pub(crate) ruling: [f64; 2],
+}
+
+impl Cone {
+	/// Creates a cone from its radius at the origin of the frame, which may be
+	/// zero, and the angle between the axis and the surface.
+	///
+	/// # Errors
+	/// Fails if the radius is negative or too large, or if the angle does not
+	/// lie strictly between 0 and π/2.
+	pub fn new(frame: Frame, radius: f64, half_angle: f64) -> Result<Self, GeometryError> {
+		if radius != 0.0 {
+			check_radius(radius)?;
+		}
+		let ruling = [sin(half_angle), cos(half_angle)];
+		if !(half_angle > 0.0 && half_angle < FRAC_PI_2 && radius <= MAX_COORDINATE * ruling[0]) {
+			return Err(GeometryError::InvalidAngle);
+		}
+		Ok(Self { frame, radius, ruling })
+	}
+}
+
+/// A sphere; the normal points away from the centre.
+///
+/// A face without loops covers the whole sphere.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sphere {
+	pub(crate) center: Vec3,
+	pub(crate) radius: f64,
+}
+
+impl Sphere {
+	/// Creates a sphere.
+	///
+	/// # Errors
+	/// Fails if the centre is not finite or the radius is not positive and finite.
+	pub fn new(center: Vec3, radius: f64) -> Result<Self, GeometryError> {
+		check_radius(radius)?;
+		if center.is_valid() {
+			Ok(Self { center, radius })
+		} else {
+			Err(GeometryError::InvalidCenter)
+		}
+	}
+}
+
 pub(crate) fn check_radius(radius: f64) -> Result<(), GeometryError> {
 	if radius > 0.0 && radius <= MAX_COORDINATE {
 		Ok(())
@@ -61,6 +123,17 @@ impl Surface {
 				let l = s.frame.to_local(p);
 				((l.x * l.x + l.y * l.y).sqrt() - s.radius).abs()
 			}
+			Self::Cone(s) => {
+				let l = s.frame.to_local(p);
+				let r = (l.x * l.x + l.y * l.y).sqrt() - s.radius;
+				let [sine, cosine] = s.ruling;
+				let along = r * sine + l.z * cosine;
+				let across = r * cosine - l.z * sine;
+				// Behind the apex the apex itself is closest.
+				let behind = (-s.radius / sine - along).max(0.0);
+				(across * across + behind * behind).sqrt()
+			}
+			Self::Sphere(s) => ((p - s.center).length() - s.radius).abs(),
 		}
 	}
 }

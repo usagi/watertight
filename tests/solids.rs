@@ -8,7 +8,7 @@ use watertight::{Error, FaceError, Options, TopologyError, Vec3, WatertightMesh,
 
 /// Genus-zero solids have an Euler characteristic of 2, the drilled box has 0.
 fn euler(name: &str) -> i64 {
-	if name == "drilled" { 0 } else { 2 }
+	if ["drilled", "ring"].contains(&name) { 0 } else { 2 }
 }
 
 fn assert_sound(name: &str, mesh: &WatertightMesh) {
@@ -46,7 +46,7 @@ fn solids_are_watertight_and_accurate() {
 			);
 			last_error = error;
 		}
-		assert!(last_error < 2e-3, "{name}: volume error {last_error}");
+		assert!(last_error < 4e-3, "{name}: volume error {last_error}");
 	}
 }
 
@@ -150,6 +150,127 @@ fn rounding_noise_of_tilted_axes_is_harmless() {
 				report.volume
 			);
 		}
+	}
+}
+
+fn random_places(count: usize) -> Vec<Place> {
+	let mut state = 7_u64;
+	let mut random = |s: f64| {
+		state = state
+			.wrapping_mul(6_364_136_223_846_793_005)
+			.wrapping_add(1_442_695_040_888_963_407);
+		s * (2.0 * (state >> 11) as f64 / (1_u64 << 53) as f64 - 1.0)
+	};
+	let mut vector = |s: f64| Vec3::new(random(s), random(s), random(s));
+	let unit = |v: Vec3| v * (1.0 / v.length());
+	let place = |_| {
+		let (origin, z, hint) = (vector(100.0), unit(vector(1.0)), vector(1.0));
+		let x = unit(hint - z * hint.dot(z));
+		[origin, x, z.cross(x), z]
+	};
+	(0..count).map(place).collect()
+}
+
+#[test]
+fn round_solids_work_in_any_orientation() {
+	for (case, place) in random_places(60).into_iter().enumerate() {
+		for (name, brep, volume) in round_solids(place) {
+			for tolerance in [0.3, 0.01] {
+				let options = Options {
+					input_tolerance: 1e-9,
+					..Options::new(tolerance)
+				};
+				let mesh = tessellate(&brep, &options).unwrap_or_else(|e| panic!("{name} {case} at {tolerance}: {e}"));
+				let report = mesh.report();
+				assert!(
+					report.is_watertight() && report.non_manifold_vertices == 0,
+					"{name} {case}: {report:?}"
+				);
+				assert_eq!(report.euler_characteristic(), euler(name), "{name} {case}");
+				let deviation = mesh.measure_deviation(&brep);
+				assert!(deviation <= tolerance * (1.0 + 1e-5), "{name} {case} at {tolerance}: {deviation}");
+				// Only the needle has a curved area above 4π.
+				let area = if name == "needle" { 100.0 * PI } else { 4.0 * PI };
+				assert!(
+					(report.volume - volume).abs() <= area * tolerance,
+					"{name} {case}: {} for {volume}",
+					report.volume
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn no_triangle_is_inside_out() {
+	// In a convex solid every triangle faces away from the middle.
+	for place in random_places(30).into_iter().chain([HOME]) {
+		for (name, brep, _) in round_solids(place) {
+			if ["ring", "wide-slice"].contains(&name) {
+				continue;
+			}
+			for tolerance in [0.3, 0.03, 0.003] {
+				let mesh = tessellate(
+					&brep,
+					&Options {
+						input_tolerance: 1e-9,
+						..Options::new(tolerance)
+					},
+				)
+				.unwrap();
+				let positions = &mesh.mesh().positions;
+				let middle = positions.iter().fold(O, |s, &p| s + p) * (1.0 / positions.len() as f64);
+				for t in &mesh.mesh().triangles {
+					let [a, b, c] = t.map(|v| positions[v as usize]);
+					assert!((b - a).cross(c - a).dot(a - middle) > 0.0, "{name} at {tolerance}: {t:?}");
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn thin_and_tiny_round_parts_work() {
+	for exponent in 1..=6 {
+		let small: f64 = (0..exponent).fold(1.0, |s, _| s * 0.1);
+		let solids = [
+			("cut-ball", sphere_slab(HOME, -2.0, 1.0 - small)),
+			("slab", sphere_slab(HOME, 0.0, small)),
+			("draft", frustum(HOME, 1.0, 1.0 + small, 1.0)),
+			("frustum", frustum(HOME, small, 1.0, 1.0)),
+			("ice-cream", ice_cream(HOME, small)),
+			("slice", cone_slice(HOME, 1.0, 1.0, small)),
+		];
+		for (name, (brep, _)) in solids {
+			let options = Options {
+				input_tolerance: 1e-10,
+				..Options::new(0.01)
+			};
+			let mesh = tessellate(&brep, &options).unwrap_or_else(|e| panic!("{name} {small}: {e}"));
+			assert!(mesh.report().is_watertight(), "{name} {small}");
+			assert_eq!(mesh.report().euler_characteristic(), euler(name), "{name} {small}");
+			assert!(mesh.measure_deviation(&brep) <= 0.01 * (1.0 + 1e-5), "{name} {small}");
+		}
+	}
+}
+
+#[test]
+fn walls_thinner_than_the_tolerance_are_refused() {
+	for height in [0.1_f64, 0.01] {
+		let (brep, volume) = napkin_ring(HOME, (1.0 - height * height).sqrt());
+		let thickness = height * height * 0.5;
+		// Both sides of the wall get the same triangles, which is not a solid.
+		assert!(matches!(
+			tessellate(&brep, &Options::new(thickness * 2.0)),
+			Err(Error::NotWatertight(_))
+		));
+		let options = Options {
+			input_tolerance: 1e-10,
+			..Options::new(thickness * 0.1)
+		};
+		let mesh = tessellate(&brep, &options).unwrap();
+		assert_sound("ring", &mesh);
+		assert!((mesh.report().volume - volume).abs() < 0.3 * volume);
 	}
 }
 

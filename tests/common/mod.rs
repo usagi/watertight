@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
-use watertight::{Arc, Brep, Coedge, Curve, Cylinder, Edge, Face, Frame, NurbsCurve, Plane, Surface, Vec3};
+use watertight::{Arc, Brep, Coedge, Cone, Curve, Cylinder, Edge, Face, Frame, NurbsCurve, Plane, Sphere, Surface, Vec3};
 
 pub const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
 pub const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);
@@ -278,6 +278,251 @@ pub fn placed_pocketed_cylinder(place: [Vec3; 4], radius: f64, inner: f64, heigh
 	(b.brep, volume)
 }
 
+/// An origin and three orthonormal axes.
+pub type Place = [Vec3; 4];
+pub const HOME: Place = [O, X, Y, Z];
+
+/// Builds solids of revolution and their pieces at any place.
+struct Placed {
+	b: Builder,
+	place: Place,
+}
+
+impl Placed {
+	fn new(place: Place) -> Self {
+		Self {
+			b: Builder::default(),
+			place,
+		}
+	}
+
+	fn dir(&self, v: Vec3) -> Vec3 {
+		self.place[1] * v.x + self.place[2] * v.y + self.place[3] * v.z
+	}
+
+	fn at(&self, v: Vec3) -> Vec3 {
+		self.place[0] + self.dir(v)
+	}
+
+	fn frame(&self, origin: Vec3, z: Vec3) -> Frame {
+		let hint = if z.x.abs() > 0.5 * z.length() { Y } else { X };
+		Frame::new(self.at(origin), self.dir(z), self.dir(hint)).unwrap()
+	}
+
+	fn vertex(&mut self, p: Vec3) -> usize {
+		let p = self.at(p);
+		self.b.vertex(p)
+	}
+
+	fn polar(&mut self, r: f64, angle: f64, z: f64) -> usize {
+		self.vertex(Vec3::new(r * angle.cos_(), r * angle.sin_(), z))
+	}
+
+	/// A circle around the Z axis that starts at the angle `start`.
+	fn circle(&mut self, r: f64, z: f64, start: f64) -> usize {
+		let v = self.polar(r, start, z);
+		let frame = self.frame(Z * z, Z);
+		self.b.arc(frame, r, start, TAU, [v, v])
+	}
+
+	/// An arc in the plane with the given normal and X axis.
+	fn arc(&mut self, z: Vec3, x: Vec3, r: f64, start: f64, sweep: f64, ends: [usize; 2]) -> usize {
+		let frame = Frame::new(self.place[0], self.dir(z), self.dir(x)).unwrap();
+		self.b.arc(frame, r, start, sweep, ends)
+	}
+
+	fn plane(&self, origin: Vec3, normal: Vec3) -> Surface {
+		Surface::Plane(Plane::new(self.frame(origin, normal)))
+	}
+
+	fn sphere(&self, center: Vec3, r: f64) -> Surface {
+		Surface::Sphere(Sphere::new(self.at(center), r).unwrap())
+	}
+
+	/// The cone through two circles around the Z axis; it widens towards `z`.
+	fn cone(&self, origin: Vec3, z: Vec3, r: f64, half_angle: f64) -> Surface {
+		Surface::Cone(Cone::new(self.frame(origin, z), r, half_angle).unwrap())
+	}
+}
+
+fn atan(x: f64) -> f64 {
+	libm::atan(x)
+}
+
+/// A cone standing on its base, with the tip up. The tip is not a vertex.
+pub fn tipped_cone(place: Place, r: f64, h: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let c = p.circle(r, 0.0, 0.4);
+	let side = p.cone(O, -Z, r, atan(r / h));
+	p.b.face(side, false, vec![vec![fwd(c)]]);
+	let base = p.plane(O, -Z);
+	p.b.face(base, false, vec![vec![rev(c)]]);
+	(p.b.brep, PI * r * r * h / 3.0)
+}
+
+/// The same with a seam from the base to a vertex at the tip.
+pub fn seamed_cone(place: Place, r: f64, h: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let c = p.circle(r, 0.0, 0.4);
+	let tip = p.vertex(Z * h);
+	let seam = p.b.line(0, tip);
+	let side = p.cone(Z * h, -Z, 0.0, atan(r / h));
+	p.b.face(side, false, vec![vec![fwd(c), seam, rev(seam.edge)]]);
+	let base = p.plane(O, -Z);
+	p.b.face(base, false, vec![vec![rev(c)]]);
+	(p.b.brep, PI * r * r * h / 3.0)
+}
+
+/// A frustum; both radii may be close, as for a draft angle.
+pub fn frustum(place: Place, r0: f64, r1: f64, h: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let (c0, c1) = (p.circle(r0, 0.0, 0.0), p.circle(r1, h, 1.3));
+	let half_angle = atan((r1 - r0).abs() / h);
+	let side = if r1 > r0 {
+		p.cone(O, Z, r0, half_angle)
+	} else {
+		p.cone(O, -Z, r0, half_angle)
+	};
+	p.b.face(side, false, vec![vec![fwd(c0)], vec![rev(c1)]]);
+	let (low, high) = (p.plane(O, -Z), p.plane(Z * h, Z));
+	p.b.face(low, false, vec![vec![rev(c0)]]);
+	p.b.face(high, false, vec![vec![fwd(c1)]]);
+	(p.b.brep, PI * h * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0)
+}
+
+/// A slice of a cone between two planes through its axis; the tip is a corner.
+pub fn cone_slice(place: Place, r: f64, h: f64, sweep: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let (a, e, center, tip) = (p.polar(r, 0.0, 0.0), p.polar(r, sweep, 0.0), p.vertex(O), p.vertex(Z * h));
+	let rim = p.arc(Z, X, r, 0.0, sweep, [a, e]);
+	let [up_a, up_e, axis, spoke_a, spoke_e] =
+		[(a, tip), (e, tip), (center, tip), (center, a), (center, e)].map(|(f, t)| p.b.line(f, t).edge);
+	let side = p.cone(O, -Z, r, atan(r / h));
+	p.b.face(side, false, vec![vec![fwd(rim), fwd(up_e), rev(up_a)]]);
+	let base = p.plane(O, -Z);
+	p.b.face(base, false, vec![vec![fwd(spoke_e), rev(rim), rev(spoke_a)]]);
+	let first = p.plane(O, -Y);
+	p.b.face(first, false, vec![vec![fwd(spoke_a), fwd(up_a), rev(axis)]]);
+	let last = p.plane(O, Vec3::new(-sweep.sin_(), sweep.cos_(), 0.0));
+	p.b.face(last, false, vec![vec![fwd(axis), rev(up_e), rev(spoke_e)]]);
+	(p.b.brep, sweep * r * r * h / 6.0)
+}
+
+/// A sphere without any edge.
+pub fn ball(place: Place, r: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let surface = p.sphere(O, r);
+	p.b.face(surface, false, vec![]);
+	(p.b.brep, 4.0 / 3.0 * PI * r * r * r)
+}
+
+/// A sphere with a seam between two vertices at its poles.
+pub fn seamed_ball(place: Place, r: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let (south, north) = (p.vertex(Z * -r), p.vertex(Z * r));
+	let seam = p.arc(-Y, X, r, -PI / 2.0, PI, [south, north]);
+	let surface = p.sphere(O, r);
+	p.b.face(surface, false, vec![vec![fwd(seam), rev(seam)]]);
+	(p.b.brep, 4.0 / 3.0 * PI * r * r * r)
+}
+
+/// The part of a unit sphere between two heights, closed by discs. A height of
+/// one or more leaves that side round.
+pub fn sphere_slab(place: Place, z0: f64, z1: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let mut loops = Vec::new();
+	let mut volume = 4.0 / 3.0 * PI;
+	for (z, up) in [(z0, false), (z1, true)] {
+		if z.abs() >= 1.0 {
+			continue;
+		}
+		let c = p.circle((1.0 - z * z).sqrt(), z, 0.2);
+		let disc = p.plane(Z * z, if up { Z } else { -Z });
+		p.b.face(disc, false, vec![vec![if up { fwd(c) } else { rev(c) }]]);
+		loops.push(vec![if up { rev(c) } else { fwd(c) }]);
+		let cap = 1.0 - if up { z } else { -z };
+		volume -= PI * cap * cap * (3.0 - cap) / 3.0;
+	}
+	let surface = p.sphere(O, 1.0);
+	p.b.face(surface, false, loops);
+	(p.b.brep, volume)
+}
+
+/// A sphere with a cylindrical hole through its centre; only its height matters.
+pub fn napkin_ring(place: Place, r: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let h = (1.0 - r * r).sqrt();
+	let (low, high) = (p.circle(r, -h, 0.0), p.circle(r, h, 2.5));
+	let surface = p.sphere(O, 1.0);
+	p.b.face(surface, false, vec![vec![fwd(low)], vec![rev(high)]]);
+	let hole = cylinder(p.frame(O, Z), r);
+	p.b.face(hole, true, vec![vec![rev(low)], vec![fwd(high)]]);
+	(p.b.brep, 4.0 / 3.0 * PI * h * h * h)
+}
+
+/// One eighth of a ball; its round face has three arcs and touches all axes.
+pub fn octant(place: Place, r: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let center = p.vertex(O);
+	let tips = [X, Y, Z].map(|d| p.vertex(d * r));
+	let quarter = PI / 2.0;
+	let arcs = [(Z, X, 0, 1), (X, Y, 1, 2), (Y, Z, 2, 0)].map(|(z, x, f, t)| p.arc(z, x, r, 0.0, quarter, [tips[f], tips[t]]));
+	let spokes = tips.map(|t| p.b.line(center, t).edge);
+	let surface = p.sphere(O, r);
+	p.b.face(surface, false, vec![arcs.map(fwd).to_vec()]);
+	for (i, normal) in [-Z, -X, -Y].into_iter().enumerate() {
+		let side = p.plane(O, normal);
+		p.b.face(side, false, vec![vec![fwd(spokes[(i + 1) % 3]), rev(arcs[i]), rev(spokes[i])]]);
+	}
+	(p.b.brep, PI * r * r * r / 6.0)
+}
+
+/// A cylinder with round ends that meet it smoothly.
+pub fn capsule(place: Place, r: f64, h: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let (c0, c1) = (p.circle(r, 0.0, 0.0), p.circle(r, h, 0.9));
+	let side = cylinder(p.frame(O, Z), r);
+	p.b.face(side, false, vec![vec![fwd(c0)], vec![rev(c1)]]);
+	let (low, high) = (p.sphere(O, r), p.sphere(Z * h, r));
+	p.b.face(low, false, vec![vec![rev(c0)]]);
+	p.b.face(high, false, vec![vec![fwd(c1)]]);
+	(p.b.brep, PI * r * r * h + 4.0 / 3.0 * PI * r * r * r)
+}
+
+/// A cone from the centre of a unit sphere, closed by the sphere.
+pub fn ice_cream(place: Place, half_angle: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let c = p.circle(half_angle.sin_(), half_angle.cos_(), 0.0);
+	let (cone, scoop) = (p.cone(O, Z, 0.0, half_angle), p.sphere(O, 1.0));
+	p.b.face(cone, false, vec![vec![rev(c)]]);
+	p.b.face(scoop, false, vec![vec![fwd(c)]]);
+	(p.b.brep, 2.0 / 3.0 * PI * (1.0 - half_angle.cos_()))
+}
+
+/// Solids with cones and spheres.
+pub fn round_solids(place: Place) -> Vec<(&'static str, Brep, f64)> {
+	let named = |name, (brep, volume)| (name, brep, volume);
+	vec![
+		named("tipped", tipped_cone(place, 1.0, 2.0)),
+		named("seamed-cone", seamed_cone(place, 1.0, 1.5)),
+		named("flat-cone", tipped_cone(place, 1.0, 0.05)),
+		named("needle", tipped_cone(place, 1.0, 100.0)),
+		named("frustum", frustum(place, 0.2, 1.0, 1.0)),
+		named("draft", frustum(place, 1.0, 0.99, 3.0)),
+		named("slice", cone_slice(place, 1.0, 1.0, 2.0)),
+		named("wide-slice", cone_slice(place, 1.0, 1.0, 5.0)),
+		named("ball", ball(place, 1.0)),
+		named("seamed-ball", seamed_ball(place, 1.0)),
+		named("dome", sphere_slab(place, 0.0, 1.0)),
+		named("cut-ball", sphere_slab(place, -2.0, 0.95)),
+		named("slab", sphere_slab(place, -0.3, 0.6)),
+		named("ring", napkin_ring(place, 0.5)),
+		named("octant", octant(place, 1.0)),
+		named("capsule", capsule(place, 0.5, 1.0)),
+		named("ice-cream", ice_cream(place, 0.5)),
+	]
+}
+
 /// Every solid of the reference set, with its exact volume.
 pub fn reference_solids() -> Vec<(&'static str, Brep, f64)> {
 	let tilted = Frame::new(Vec3::new(5.0, -3.0, 2.0), Vec3::new(0.2, 0.3, 1.0), X).unwrap();
@@ -293,7 +538,7 @@ pub fn reference_solids() -> Vec<(&'static str, Brep, f64)> {
 		],
 	);
 	let (tall, tall_volume) = pocketed_cylinder(1.0, 0.5, 200.0, &[[2.0, 0.3, 99.0, 101.0]]);
-	vec![
+	let mut solids = vec![
 		("cuboid", cuboid(Vec3::new(1.0, 2.0, 3.0)), 6.0),
 		("seamless", seamless_cylinder(tilted, 1.0, 2.0, [0.0, 0.7]), 2.0 * PI),
 		("seamed", seamed_cylinder(1.0, 2.0), 2.0 * PI),
@@ -302,5 +547,7 @@ pub fn reference_solids() -> Vec<(&'static str, Brep, f64)> {
 		("half", half_cylinder(1.0, 2.0, PI), PI),
 		("pockets", pockets, pockets_volume),
 		("tall", tall, tall_volume),
-	]
+	];
+	solids.extend(round_solids(HOME));
+	solids
 }

@@ -18,6 +18,9 @@ mod error;
 mod face;
 mod math;
 mod mesh;
+mod planar;
+mod revolved;
+mod sphere;
 mod surface;
 mod tessellate;
 
@@ -26,5 +29,5 @@ pub use curve::{Arc, Curve, NurbsCurve};
 pub use error::{Error, FaceError, GeometryError, TopologyError};
 pub use math::{Frame, Vec3};
 pub use mesh::{Mesh, MeshReport, WatertightMesh};
-pub use surface::{Cylinder, Plane, Surface};
+pub use surface::{Cone, Cylinder, Plane, Sphere, Surface};
 pub use tessellate::{Options, tessellate};
