@@ -75,14 +75,7 @@ pub(crate) fn triangulate(surface: &Sphere, loops: &[Vec<BoundaryPoint>], option
 	let nodes = |(l, directions): (&Vec<BoundaryPoint>, &Vec<Vec3>)| -> Loop {
 		let node = |(p, d): (&BoundaryPoint, &Vec3)| {
 			let base = projection.project(*d);
-			(
-				Node {
-					id: FaceVertex::Boundary(p.id),
-					base,
-					turn: 0,
-				},
-				Some(p.edge),
-			)
+			(Node::new(FaceVertex::Boundary(p.id), base), Some(p.edge))
 		};
 		l.iter().zip(directions).map(node).collect()
 	};
@@ -131,14 +124,7 @@ fn choose_pole(boundary: &[Vec<Vec3>]) -> Vec3 {
 impl Patch<'_> {
 	fn insert(&mut self, d: Vec3, near: Option<FixedVertexHandle>) -> Result<(), Failure> {
 		let id = self.mesh.add_interior(self.surface.center + d * self.surface.radius);
-		let v = self.planar.insert(
-			Node {
-				id,
-				base: self.projection.project(d),
-				turn: 0,
-			},
-			near,
-		)?;
+		let v = self.planar.insert(Node::new(id, self.projection.project(d)), near)?;
 		debug_assert_eq!(v.index(), self.directions.len());
 		self.directions.push(d);
 		Ok(())

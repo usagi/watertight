@@ -33,11 +33,13 @@ assert!(mesh.report().is_watertight());
 
 | Curves | Surfaces |
 | --- | --- |
-| Line, circular arc, NURBS | Plane, circular cylinder, circular cone, sphere |
+| Line, circular arc, NURBS | Plane, circular cylinder, circular cone, sphere, torus |
 
-The tip of a cone and the poles of a sphere need no vertices, loops or seams, but may have them. A face without loops covers a whole sphere.
+The tip of a cone, the poles of a sphere and the periods of a torus need no vertices, loops or seams, but may have them. A face without loops covers a whole sphere or torus.
 
-Tori and NURBS surfaces are planned next.
+A torus must not reach its own axis. A torus face without a seam or a boundary around it is refused if its holes leave no straight line free in either direction.
+
+NURBS surfaces are planned next.
 
 ## Example
 

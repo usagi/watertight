@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
-use watertight::{Arc, Brep, Coedge, Cone, Curve, Cylinder, Edge, Face, Frame, NurbsCurve, Plane, Sphere, Surface, Vec3};
+use watertight::{Arc, Brep, Coedge, Cone, Curve, Cylinder, Edge, Face, Frame, NurbsCurve, Plane, Sphere, Surface, Torus, Vec3};
 
 pub const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
 pub const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);
@@ -365,10 +365,41 @@ impl Placed {
 		Surface::Sphere(Sphere::new(self.at(center), r).unwrap())
 	}
 
+	fn torus(&self, origin: Vec3, major: f64, minor: f64) -> Surface {
+		Surface::Torus(Torus::new(self.frame(origin, Z), major, minor).unwrap())
+	}
+
+	/// A circle around the tube of a torus at the origin; it runs from the outside to the top.
+	fn tube_circle(&mut self, major: f64, minor: f64, u: f64, v: f64) -> usize {
+		let (at, out, side) = tube(major, u);
+		let start = self.vertex(at + (out * v.cos_() + Z * v.sin_()) * minor);
+		let frame = Frame::new(self.at(at), self.dir(-side), self.dir(out)).unwrap();
+		self.b.arc(frame, minor, v, TAU, [start, start])
+	}
+
+	/// An arc like that between two given vertices.
+	fn tube_arc(&mut self, origin: Vec3, major: f64, minor: f64, u: f64, [v0, v1]: [f64; 2], ends: [usize; 2]) -> usize {
+		let (at, out, side) = tube(major, u);
+		let frame = Frame::new(self.at(origin + at), self.dir(-side), self.dir(out)).unwrap();
+		self.b.arc(frame, minor, v0, v1 - v0, ends)
+	}
+
+	/// An arc around the Z axis between two given vertices.
+	fn level_arc(&mut self, r: f64, z: f64, [u0, u1]: [f64; 2], ends: [usize; 2]) -> usize {
+		let frame = self.frame(Z * z, Z);
+		self.b.arc(frame, r, u0, u1 - u0, ends)
+	}
+
 	/// The cone through two circles around the Z axis; it widens towards `z`.
 	fn cone(&self, origin: Vec3, z: Vec3, r: f64, half_angle: f64) -> Surface {
 		Surface::Cone(Cone::new(self.frame(origin, z), r, half_angle).unwrap())
 	}
+}
+
+/// Centre of the tube at an angle, and the directions away from the axis and along the tube.
+fn tube(major: f64, u: f64) -> (Vec3, Vec3, Vec3) {
+	let out = Vec3::new(u.cos_(), u.sin_(), 0.0);
+	(out * major, out, Vec3::new(-u.sin_(), u.cos_(), 0.0))
 }
 
 fn atan(x: f64) -> f64 {
@@ -525,6 +556,229 @@ pub fn ice_cream(place: Place, half_angle: f64) -> (Brep, f64) {
 	(p.b.brep, 2.0 / 3.0 * PI * (1.0 - half_angle.cos_()))
 }
 
+/// A ring without any edge.
+pub fn donut(place: Place, major: f64, minor: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let surface = p.torus(O, major, minor);
+	p.b.face(surface, false, vec![]);
+	(p.b.brep, 2.0 * PI * PI * major * minor * minor)
+}
+
+/// A ring with one seam in each direction, both through one vertex.
+pub fn seamed_donut(place: Place, major: f64, minor: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let around = p.circle(major + minor, 0.0, 0.0);
+	let tube = p.tube_arc(O, major, minor, 0.0, [0.0, TAU], [0, 0]);
+	let surface = p.torus(O, major, minor);
+	p.b.face(surface, false, vec![vec![fwd(around), fwd(tube), rev(around), rev(tube)]]);
+	(p.b.brep, 2.0 * PI * PI * major * minor * minor)
+}
+
+/// A ring whose face is split into two bands by circles that wind around both
+/// the axis and the tube.
+pub fn twisted_donut(place: Place, major: f64, minor: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let tilt = minor / major;
+	let circles = [0.0_f64, 2.0].map(|turn| {
+		let rotate = |v: Vec3| Vec3::new(v.x * turn.cos_() - v.y * turn.sin_(), v.x * turn.sin_() + v.y * turn.cos_(), v.z);
+		let x = rotate(Vec3::new((1.0 - tilt * tilt).sqrt(), 0.0, tilt));
+		let centre = rotate(Y * minor);
+		let start = p.vertex(centre + x * major);
+		let frame = Frame::new(p.at(centre), p.dir(x.cross(rotate(Y))), p.dir(x)).unwrap();
+		p.b.arc(frame, major, 0.0, TAU, [start, start])
+	});
+	for [a, b] in [[0, 1], [1, 0]] {
+		let surface = p.torus(O, major, minor);
+		p.b.face(surface, false, vec![vec![fwd(circles[a])], vec![rev(circles[b])]]);
+	}
+	(p.b.brep, 2.0 * PI * PI * major * minor * minor)
+}
+
+/// A bent round bar with flat ends.
+pub fn elbow(place: Place, major: f64, minor: f64, sweep: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let (first, last) = (p.tube_circle(major, minor, 0.0, 0.3), p.tube_circle(major, minor, sweep, 2.0));
+	let surface = p.torus(O, major, minor);
+	p.b.face(surface, false, vec![vec![rev(first)], vec![fwd(last)]]);
+	let start = p.plane(O, -Y);
+	p.b.face(start, false, vec![vec![fwd(first)]]);
+	let end = p.plane(O, tube(major, sweep).2);
+	p.b.face(end, false, vec![vec![rev(last)]]);
+	(p.b.brep, PI * minor * minor * major * sweep)
+}
+
+/// The upper half of a ring.
+pub fn half_donut(place: Place, major: f64, minor: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let (outer, inner) = (p.circle(major + minor, 0.0, 0.0), p.circle(major - minor, 0.0, 1.0));
+	let surface = p.torus(O, major, minor);
+	p.b.face(surface, false, vec![vec![fwd(outer)], vec![rev(inner)]]);
+	let base = p.plane(O, -Z);
+	p.b.face(base, false, vec![vec![rev(outer)], vec![fwd(inner)]]);
+	(p.b.brep, PI * PI * major * minor * minor)
+}
+
+/// Volume of a disc whose rim is rounded on one side, from the rounding up.
+fn rounded_disc(r: f64, round: f64) -> f64 {
+	let flat = r - round;
+	PI * (flat * flat * round + flat * PI * round * round * 0.5 + round * round * round * 2.0 / 3.0)
+}
+
+/// A cylinder with a rounded upper edge.
+pub fn rounded_cylinder(place: Place, r: f64, h: f64, round: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let (low, rim, top) = (p.circle(r, 0.0, 0.0), p.circle(r, h - round, 1.0), p.circle(r - round, h, 2.0));
+	let side = cylinder(p.frame(O, Z), r);
+	p.b.face(side, false, vec![vec![fwd(low)], vec![rev(rim)]]);
+	let edge = p.torus(Z * (h - round), r - round, round);
+	p.b.face(edge, false, vec![vec![fwd(rim)], vec![rev(top)]]);
+	let (base, lid) = (p.plane(O, -Z), p.plane(Z * h, Z));
+	p.b.face(base, false, vec![vec![rev(low)]]);
+	p.b.face(lid, false, vec![vec![fwd(top)]]);
+	(p.b.brep, PI * r * r * (h - round) + rounded_disc(r, round))
+}
+
+/// A slice of it between two planes through the axis, so the rounding is a patch.
+pub fn rounded_slice(place: Place, r: f64, h: f64, round: f64, sweep: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let (center, middle) = (p.vertex(O), p.vertex(Z * h));
+	let mut corners = |radius: f64, z: f64| [0.0, sweep].map(|u| p.polar(radius, u, z));
+	let (low, rim, top) = (corners(r, 0.0), corners(r, h - round), corners(r - round, h));
+	let span = [0.0, sweep];
+	let (low_arc, rim_arc, top_arc) = (
+		p.level_arc(r, 0.0, span, low),
+		p.level_arc(r, h - round, span, rim),
+		p.level_arc(r - round, h, span, top),
+	);
+	let bends = [0, 1].map(|i| p.tube_arc(Z * (h - round), r - round, round, span[i], [0.0, PI / 2.0], [rim[i], top[i]]));
+	let ups = [0, 1].map(|i| p.b.line(low[i], rim[i]).edge);
+	let spokes = [0, 1].map(|i| p.b.line(center, low[i]).edge);
+	let lids = [0, 1].map(|i| p.b.line(middle, top[i]).edge);
+	let axis = p.b.line(center, middle).edge;
+	let side = cylinder(p.frame(O, Z), r);
+	p.b.face(side, false, vec![vec![fwd(low_arc), fwd(ups[1]), rev(rim_arc), rev(ups[0])]]);
+	let edge = p.torus(Z * (h - round), r - round, round);
+	p.b.face(edge, false, vec![vec![fwd(rim_arc), fwd(bends[1]), rev(top_arc), rev(bends[0])]]);
+	let (base, lid) = (p.plane(O, -Z), p.plane(Z * h, Z));
+	p.b.face(base, false, vec![vec![fwd(spokes[1]), rev(low_arc), rev(spokes[0])]]);
+	p.b.face(lid, false, vec![vec![fwd(lids[0]), fwd(top_arc), rev(lids[1])]]);
+	let first = p.plane(O, -Y);
+	p.b.face(
+		first,
+		false,
+		vec![vec![fwd(spokes[0]), fwd(ups[0]), fwd(bends[0]), rev(lids[0]), rev(axis)]],
+	);
+	let last = p.plane(O, tube(r, sweep).2);
+	p.b.face(
+		last,
+		false,
+		vec![vec![fwd(axis), fwd(lids[1]), rev(bends[1]), rev(ups[1]), rev(spokes[1])]],
+	);
+	(p.b.brep, (PI * r * r * (h - round) + rounded_disc(r, round)) * sweep / TAU)
+}
+
+/// A cylinder with a half-round groove around it, the hollow side of a torus.
+pub fn pulley(place: Place, r: f64, h: f64, groove: f64) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let heights = [0.0, h * 0.5 - groove, h * 0.5 + groove, h];
+	let c: Vec<usize> = heights
+		.iter()
+		.zip([0.0, 1.0, 2.0, 3.0])
+		.map(|(&z, start)| p.circle(r, z, start))
+		.collect();
+	for (a, b) in [(0, 1), (2, 3)] {
+		let side = cylinder(p.frame(O, Z), r);
+		p.b.face(side, false, vec![vec![fwd(c[a])], vec![rev(c[b])]]);
+	}
+	let hollow = p.torus(Z * (h * 0.5), r, groove);
+	p.b.face(hollow, true, vec![vec![fwd(c[1])], vec![rev(c[2])]]);
+	let (base, lid) = (p.plane(O, -Z), p.plane(Z * h, Z));
+	p.b.face(base, false, vec![vec![rev(c[0])]]);
+	p.b.face(lid, false, vec![vec![fwd(c[3])]]);
+	let removed = PI * groove * groove * PI * (r - 4.0 * groove / (3.0 * PI));
+	(p.b.brep, PI * r * r * h - removed)
+}
+
+/// A ring with pockets, each given by its angles around the axis and around the
+/// tube, the latter between 0 and π/2. The ring itself has no other edges.
+pub fn pocketed_donut(place: Place, major: f64, minor: f64, inner: f64, pockets: &[[f64; 4]]) -> (Brep, f64) {
+	let mut p = Placed::new(place);
+	let mut side = Vec::new();
+	let mut volume = 2.0 * PI * PI * major * minor * minor;
+	for &[u0, u1, v0, v1] in pockets {
+		let (us, vs) = ([u0, u1], [v0, v1]);
+		let (cube, square) = (
+			(minor * minor * minor - inner * inner * inner) / 3.0,
+			(minor * minor - inner * inner) * 0.5,
+		);
+		volume -= (u1 - u0) * (major * square * (v1 - v0) + cube * (v1.sin_() - v0.sin_()));
+		// Corners by depth, then v, then u.
+		let corners = [minor, inner].map(|r| vs.map(|v| us.map(|u| p.polar(major + r * v.cos_(), u, r * v.sin_()))));
+		let level: [[usize; 2]; 2] = [0, 1].map(|d| {
+			let r = [minor, inner][d];
+			[0, 1].map(|j| p.level_arc(major + r * vs[j].cos_(), r * vs[j].sin_(), us, corners[d][j]))
+		});
+		let bend: [[usize; 2]; 2] =
+			[0, 1].map(|d| [0, 1].map(|i| p.tube_arc(O, major, [minor, inner][d], us[i], vs, [corners[d][0][i], corners[d][1][i]])));
+		let spoke = [0, 1].map(|j| [0, 1].map(|i| p.b.line(corners[1][j][i], corners[0][j][i]).edge));
+		side.push(vec![fwd(bend[0][0]), fwd(level[0][1]), rev(bend[0][1]), rev(level[0][0])]);
+		let floor = p.torus(O, major, inner);
+		p.b.face(
+			floor,
+			false,
+			vec![vec![fwd(level[1][0]), fwd(bend[1][1]), rev(level[1][1]), rev(bend[1][0])]],
+		);
+		// The walls across the tube are cones; the material is below the first and above the second.
+		let cones = vs.map(|v| p.cone(Z * (-major * (v.sin_() / v.cos_())), Z, 0.0, PI / 2.0 - v));
+		p.b.face(
+			cones[0],
+			true,
+			vec![vec![fwd(spoke[0][0]), fwd(level[0][0]), rev(spoke[0][1]), rev(level[1][0])]],
+		);
+		p.b.face(
+			cones[1],
+			false,
+			vec![vec![fwd(level[1][1]), fwd(spoke[1][1]), rev(level[0][1]), rev(spoke[1][0])]],
+		);
+		let planes = [p.plane(O, tube(1.0, u0).2), p.plane(O, -tube(1.0, u1).2)];
+		p.b.face(
+			planes[0],
+			false,
+			vec![vec![fwd(bend[1][0]), fwd(spoke[1][0]), rev(bend[0][0]), rev(spoke[0][0])]],
+		);
+		p.b.face(
+			planes[1],
+			false,
+			vec![vec![fwd(spoke[0][1]), fwd(bend[0][1]), rev(spoke[1][1]), rev(bend[1][1])]],
+		);
+	}
+	let surface = p.torus(O, major, minor);
+	p.b.face(surface, false, side);
+	(p.b.brep, volume)
+}
+
+/// Solids with tori.
+pub fn torus_solids(place: Place) -> Vec<(&'static str, Brep, f64)> {
+	let named = |name, (brep, volume)| (name, brep, volume);
+	vec![
+		named("donut", donut(place, 1.0, 0.4)),
+		named("fat-donut", donut(place, 1.0, 0.95)),
+		named("thin-donut", donut(place, 1.0, 0.03)),
+		named("seamed-donut", seamed_donut(place, 1.0, 0.4)),
+		named("twisted-donut", twisted_donut(place, 1.0, 0.4)),
+		named("half-donut", half_donut(place, 1.0, 0.5)),
+		named(
+			"pocketed-donut",
+			pocketed_donut(place, 1.0, 0.5, 0.3, &[[0.2, 1.4, 0.3, 1.2], [2.0, 5.5, 0.6, 1.0]]),
+		),
+		named("elbow", elbow(place, 1.0, 0.4, 1.5)),
+		named("long-elbow", elbow(place, 1.0, 0.2, 5.0)),
+		named("rounded", rounded_cylinder(place, 1.0, 1.0, 0.2)),
+		named("rounded-slice", rounded_slice(place, 1.0, 1.0, 0.3, 2.0)),
+		named("pulley", pulley(place, 1.0, 1.0, 0.3)),
+	]
+}
+
 /// Solids with cones and spheres.
 pub fn round_solids(place: Place) -> Vec<(&'static str, Brep, f64)> {
 	let named = |name, (brep, volume)| (name, brep, volume);
@@ -575,5 +829,6 @@ pub fn reference_solids() -> Vec<(&'static str, Brep, f64)> {
 		("tall", tall, tall_volume),
 	];
 	solids.extend(round_solids(HOME));
+	solids.extend(torus_solids(HOME));
 	solids
 }

@@ -66,7 +66,7 @@ pub enum TopologyError {
 		/// Uses against the edge.
 		backward: usize,
 	},
-	/// A loop is empty, or a face other than a whole sphere has no loops.
+	/// A loop is empty, or a face other than a whole sphere or torus has no loops.
 	EmptyLoop {
 		/// Face index.
 		face: usize,
@@ -128,7 +128,7 @@ pub enum FaceError {
 pub enum GeometryError {
 	/// Axes are zero, parallel or not finite.
 	InvalidFrame,
-	/// The radius is not a positive finite number.
+	/// A radius is not a positive finite number, or the tube of a torus reaches its axis.
 	InvalidRadius,
 	/// The half angle of a cone does not lie strictly between 0 and π/2.
 	InvalidAngle,
@@ -202,7 +202,7 @@ impl fmt::Display for GeometryError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str(match self {
 			Self::InvalidFrame => "invalid frame axes",
-			Self::InvalidRadius => "the radius must be positive and finite",
+			Self::InvalidRadius => "radii must be positive and finite, and a torus must not reach its axis",
 			Self::InvalidAngle => "the half angle must lie between 0 and π/2",
 			Self::InvalidCenter => "invalid centre",
 			Self::InvalidRange => "invalid parameter range",

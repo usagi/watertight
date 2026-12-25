@@ -14,6 +14,8 @@ pub enum Surface {
 	Cone(Cone),
 	/// A sphere.
 	Sphere(Sphere),
+	/// A torus without self-intersection.
+	Torus(Torus),
 }
 
 /// A plane through the origin of its frame; the normal is the Z axis.
@@ -105,6 +107,34 @@ impl Sphere {
 	}
 }
 
+/// A torus around the Z axis of its frame; the normal points out of the tube.
+///
+/// A face without loops covers the whole torus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Torus {
+	pub(crate) frame: Frame,
+	pub(crate) major: f64,
+	pub(crate) minor: f64,
+}
+
+impl Torus {
+	/// Creates a torus from the radius of the circle in the middle of the tube
+	/// and the radius of the tube.
+	///
+	/// # Errors
+	/// Fails if a radius is not positive and finite, or if the tube would reach
+	/// the axis, that is, unless `minor < major`.
+	pub fn new(frame: Frame, major: f64, minor: f64) -> Result<Self, GeometryError> {
+		check_radius(major)?;
+		check_radius(minor)?;
+		if minor < major {
+			Ok(Self { frame, major, minor })
+		} else {
+			Err(GeometryError::InvalidRadius)
+		}
+	}
+}
+
 pub(crate) fn check_radius(radius: f64) -> Result<(), GeometryError> {
 	if radius > 0.0 && radius <= MAX_COORDINATE {
 		Ok(())
@@ -132,6 +162,11 @@ impl Surface {
 				// Behind the apex the apex itself is closest.
 				let behind = (-s.radius / sine - along).max(0.0);
 				(across * across + behind * behind).sqrt()
+			}
+			Self::Torus(s) => {
+				let l = s.frame.to_local(p);
+				let r = (l.x * l.x + l.y * l.y).sqrt() - s.major;
+				((r * r + l.z * l.z).sqrt() - s.minor).abs()
 			}
 			Self::Sphere(s) => ((p - s.center).length() - s.radius).abs(),
 		}

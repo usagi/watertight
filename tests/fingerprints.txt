@@ -23,3 +23,15 @@ ring c8f5d2382e7fb814
 octant bc2f4578aafcf63d
 capsule e324f7c6d002ab56
 ice-cream 59da5681082a6565
+donut 1ac15a7289a10099
+fat-donut 2c0d36c2c4c5436f
+thin-donut 4ce6e548f323c872
+seamed-donut 96d8fc4257f06c92
+twisted-donut 56bd2acb381454bf
+half-donut 776438df57b5e6c0
+pocketed-donut 1c6762dd876216ae
+elbow d77b009a761befa8
+long-elbow 2317b9a4c8fae92c
+rounded 8819673fafa51217
+rounded-slice 9755330675501209
+pulley 339dbf5b9cfe054a

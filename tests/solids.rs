@@ -8,7 +8,11 @@ use watertight::{Brep, Error, FaceError, Options, TopologyError, Vec3, Watertigh
 
 /// Genus-zero solids have an Euler characteristic of 2, the drilled box has 0.
 fn euler(name: &str) -> i64 {
-	if ["drilled", "ring"].contains(&name) { 0 } else { 2 }
+	if ["drilled", "ring"].contains(&name) || name.ends_with("donut") {
+		0
+	} else {
+		2
+	}
 }
 
 fn assert_sound(name: &str, mesh: &WatertightMesh) {
@@ -46,7 +50,9 @@ fn solids_are_watertight_and_accurate() {
 			);
 			last_error = error;
 		}
-		assert!(last_error < 4e-3, "{name}: volume error {last_error}");
+		// A thin tube has much surface for its volume.
+		let limit = if name == "thin-donut" { 0.02 } else { 4e-3 };
+		assert!(last_error < limit, "{name}: volume error {last_error}");
 	}
 }
 
@@ -174,7 +180,10 @@ fn random_places(count: usize) -> Vec<Place> {
 #[test]
 fn round_solids_work_in_any_orientation() {
 	for (case, place) in random_places(60).into_iter().enumerate() {
-		for (name, brep, volume) in round_solids(place) {
+		for (name, brep, volume) in round_solids(place)
+			.into_iter()
+			.chain(if case < 12 { torus_solids(place) } else { vec![] })
+		{
 			for tolerance in [0.3, 0.01] {
 				let options = Options {
 					input_tolerance: 1e-9,
@@ -225,6 +234,85 @@ fn no_triangle_is_inside_out() {
 					assert!((b - a).cross(c - a).dot(a - middle) > 0.0, "{name} at {tolerance}: {t:?}");
 				}
 			}
+		}
+	}
+}
+
+/// The smallest cosine between a triangle on a torus around the Z axis and the surface.
+fn worst_alignment(mesh: &WatertightMesh, faces: &[u32], major: f64) -> f64 {
+	let positions = &mesh.mesh().positions;
+	let triangles = mesh
+		.mesh()
+		.triangles
+		.iter()
+		.zip(mesh.triangle_faces())
+		.filter(|(_, f)| faces.contains(f));
+	let cosine = |(t, _): (&[u32; 3], &u32)| {
+		let [a, b, c] = t.map(|v| positions[v as usize]);
+		let normal = (b - a).cross(c - a);
+		let middle = (a + b + c) * (1.0 / 3.0);
+		let radius = (middle.x * middle.x + middle.y * middle.y).sqrt();
+		let out = middle - Vec3::new(middle.x, middle.y, 0.0) * (major / radius);
+		normal.dot(out) / (normal.length() * out.length())
+	};
+	triangles.map(cosine).fold(1.0, f64::min)
+}
+
+#[test]
+fn torus_triangles_follow_the_surface() {
+	let solids = [
+		(donut(HOME, 1.0, 0.4), vec![0]),
+		(donut(HOME, 1.0, 0.95), vec![0]),
+		(donut(HOME, 1.0, 0.03), vec![0]),
+		(donut(HOME, 1.0, 0.001), vec![0]),
+		(seamed_donut(HOME, 1.0, 0.4), vec![0]),
+		(twisted_donut(HOME, 1.0, 0.4), vec![0, 1]),
+		(twisted_donut(HOME, 1.0, 0.8), vec![0, 1]),
+		(half_donut(HOME, 1.0, 0.5), vec![0]),
+		(elbow(HOME, 1.0, 0.4, 1.5), vec![0]),
+		(
+			pocketed_donut(HOME, 1.0, 0.5, 0.3, &[[0.2, 1.4, 0.3, 1.2], [2.0, 5.5, 0.6, 1.0]]),
+			vec![6 * 2],
+		),
+	];
+	for (i, ((brep, _), faces)) in solids.iter().enumerate() {
+		for tolerance in [0.3, 0.03, 0.003] {
+			let mesh = tessellate(brep, &Options::new(tolerance)).unwrap_or_else(|e| panic!("{i} at {tolerance}: {e}"));
+			let worst = worst_alignment(&mesh, faces, 1.0);
+			assert!(worst > 0.5, "{i} at {tolerance}: {worst}");
+		}
+	}
+}
+
+#[test]
+fn torus_pockets_in_any_position_are_cut_around() {
+	let mut state = 11_u64;
+	let mut random = |low: f64, high: f64| {
+		state = state
+			.wrapping_mul(6_364_136_223_846_793_005)
+			.wrapping_add(1_442_695_040_888_963_407);
+		low + (high - low) * ((state >> 11) as f64 / (1_u64 << 53) as f64)
+	};
+	for case in 0..40 {
+		// Up to four pockets that leave narrow bars between them, all around the ring.
+		let count = 1 + case % 4;
+		let start = random(-PI, PI);
+		let width = 2.0 * PI / f64::from(count);
+		let pockets: Vec<[f64; 4]> = (0..count)
+			.map(|i| {
+				let (u, v) = (start + width * f64::from(i), random(0.05, 0.9));
+				[u + random(0.02, 0.1), u + width - random(0.02, 0.1), v, random(v + 0.05, 1.5)]
+			})
+			.collect();
+		let (minor, major) = (random(0.1, 0.9), 1.0);
+		let (brep, volume) = pocketed_donut(HOME, major, minor, minor * random(0.3, 0.9), &pockets);
+		for tolerance in [0.2, 0.01] {
+			let mesh = tessellate(&brep, &Options::new(tolerance)).unwrap_or_else(|e| panic!("{case} at {tolerance}: {e}"));
+			assert_sound("pocketed-donut", &mesh);
+			assert!(mesh.measure_deviation(&brep) <= tolerance * (1.0 + 1e-5), "{case}");
+			// Less than twice the area of the ring is curved.
+			let area = 8.0 * PI * PI * major * minor;
+			assert!((mesh.report().volume - volume).abs() < area * tolerance, "{case}");
 		}
 	}
 }

@@ -25,11 +25,13 @@ mod revolved;
 mod sphere;
 mod surface;
 mod tessellate;
+mod torus;
+mod unroll;
 
 pub use brep::{Brep, Coedge, Edge, Face};
 pub use curve::{Arc, Curve, NurbsCurve};
 pub use error::{Error, FaceError, GeometryError, TopologyError};
 pub use math::{Frame, Vec3};
 pub use mesh::{Mesh, MeshReport, WatertightMesh};
-pub use surface::{Cone, Cylinder, Plane, Sphere, Surface};
+pub use surface::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
 pub use tessellate::{Options, tessellate};

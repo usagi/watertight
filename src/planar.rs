@@ -6,7 +6,7 @@ use spade::handles::FixedVertexHandle;
 use spade::{ConstrainedDelaunayTriangulation, HasPosition, Point2, PositionInTriangulation, Triangulation};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 /// A vertex in parameter space. On a periodic surface the same vertex appears
 /// once per turn; the position is always derived in the same way, so equal
@@ -15,22 +15,38 @@ use std::f64::consts::{PI, TAU};
 pub(crate) struct Node {
 	pub id: FaceVertex,
 	pub base: [f64; 2],
-	pub turn: i32,
+	/// Whole turns in both directions. The first period is always 2π.
+	pub turn: [i32; 2],
+	/// Length of the second period, or zero if there is none.
+	pub rise: f64,
 }
 
 impl Node {
+	/// A node on a surface that is periodic in the first direction at most.
+	pub fn new(id: FaceVertex, base: [f64; 2]) -> Self {
+		Self {
+			id,
+			base,
+			turn: [0; 2],
+			rise: 0.0,
+		}
+	}
+
 	/// Identifies one appearance of a vertex. The apex of a cone appears at many angles.
-	pub fn key(&self) -> (FaceVertex, i32, u64) {
+	pub fn key(&self) -> (FaceVertex, [i32; 2], u64) {
 		(self.id, self.turn, self.base[0].to_bits())
 	}
 
 	pub fn position(&self) -> [f64; 2] {
-		[snap(self.base[0] + f64::from(self.turn) * TAU), snap(self.base[1])]
+		[
+			snap(self.base[0] + f64::from(self.turn[0]) * TAU),
+			snap(self.base[1] + f64::from(self.turn[1]) * self.rise),
+		]
 	}
 
-	pub fn shifted(self, turns: i32) -> Self {
+	pub fn shifted(self, turns: [i32; 2]) -> Self {
 		Self {
-			turn: self.turn + turns,
+			turn: [self.turn[0] + turns[0], self.turn[1] + turns[1]],
 			..self
 		}
 	}
@@ -60,7 +76,7 @@ pub(crate) struct Planar {
 	/// For a constraint between vertices `a < b`: how often loops run from `a`
 	/// to `b` minus how often they run back, and the edges it came from.
 	constraints: BTreeMap<(usize, usize), (i32, Vec<usize>)>,
-	handles: BTreeMap<(FaceVertex, i32, u64), FixedVertexHandle>,
+	handles: BTreeMap<(FaceVertex, [i32; 2], u64), FixedVertexHandle>,
 }
 
 impl Planar {
@@ -192,13 +208,12 @@ impl Planar {
 
 	/// Shortest way from the lower (owner 0) to the upper (owner 1) boundary
 	/// along triangulation edges that lie inside the band.
-	pub fn shortest_path(&self, nodes: &BTreeMap<usize, (usize, Node)>) -> Option<Vec<Node>> {
+	pub fn shortest_path(&self, nodes: &BTreeMap<usize, (usize, Node)>, is_start: &dyn Fn(&Node) -> bool) -> Option<Vec<Node>> {
 		let handles: BTreeMap<usize, FixedVertexHandle> = self.cdt.vertices().map(|v| (v.index(), v.fix())).collect();
 		let mut best: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
 		let mut queue = BinaryHeap::new();
 		for (&v, (owner, node)) in nodes {
-			// Start in the middle copy, away from the open ends of the band.
-			if *owner == 0 && (-PI..PI).contains(&Node::position(node)[0]) {
+			if *owner == 0 && is_start(node) {
 				best.insert(v, (0.0, v));
 				queue.push(Reverse((Length(0.0), v)));
 			}

@@ -8,10 +8,11 @@ use crate::planar::{Loop, Node, Planar};
 use crate::revolved::Revolved;
 use crate::surface::{Plane, Surface};
 use crate::tessellate::Options;
-use crate::{FaceError, revolved, sphere};
+use crate::{FaceError, revolved, sphere, torus};
 use robust::{Coord, orient2d};
 use spade::Triangulation;
 use std::collections::BTreeSet;
+use std::f64::consts::TAU;
 
 /// A vertex of the triangulated face.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,13 +60,14 @@ pub(crate) fn triangulate(surface: &Surface, loops: &[Vec<BoundaryPoint>], optio
 	let mesh = match surface {
 		Surface::Plane(s) => {
 			let mut mesh = FaceMesh::default();
-			let planar = constrain(&with_holes(split_by_area(flatten(s, loops)?)?, 0)?)?;
+			let planar = constrain(&with_holes(split_by_area(flatten(s, loops)?)?)?)?;
 			mesh.collect(&planar)?;
 			mesh
 		}
 		Surface::Cylinder(s) => revolved::triangulate(Revolved::cylinder(s), loops, options)?,
 		Surface::Cone(s) => revolved::triangulate(Revolved::cone(s), loops, options)?,
 		Surface::Sphere(s) => sphere::triangulate(s, loops, options)?,
+		Surface::Torus(s) => torus::triangulate(s, loops, options)?,
 	};
 	if mesh.triangles.is_empty() {
 		Err(FaceError::Degenerate.into())
@@ -117,14 +119,7 @@ fn flatten(plane: &Plane, loops: &[Vec<BoundaryPoint>]) -> Result<Vec<Loop>, Fai
 	let node = |p: &BoundaryPoint| {
 		let q = local(p);
 		let base = [(q.x - x_min) / size, (q.y - y_min) / size];
-		(
-			Node {
-				id: FaceVertex::Boundary(p.id),
-				base,
-				turn: 0,
-			},
-			Some(p.edge),
-		)
+		(Node::new(FaceVertex::Boundary(p.id), base), Some(p.edge))
 	};
 	Ok(loops.iter().map(|l| l.iter().map(node).collect()).collect())
 }
@@ -139,11 +134,22 @@ pub(crate) fn split_by_area(loops: Vec<Loop>) -> Result<Vec<Loop>, Failure> {
 	Ok(outer)
 }
 
-/// Shifts the inner loops by up to `reach` turns so that they lie inside the first loop.
-pub(crate) fn with_holes(mut loops: Vec<Loop>, reach: i32) -> Result<Vec<Loop>, Failure> {
+/// Shifts the inner loops by whole turns so that they lie inside the first loop.
+pub(crate) fn with_holes(mut loops: Vec<Loop>) -> Result<Vec<Loop>, Failure> {
 	let holes = loops.split_off(1);
+	let range = |l: &Loop, i: usize| bounds(l.iter().map(|(n, _)| n.position()[i]));
 	for hole in holes {
-		let placed = (-reach..=reach)
+		// Only shifts that make the bounding boxes overlap can work.
+		let [x, y] = [(0, TAU), (1, hole[0].0.rise)].map(|(i, period)| {
+			let ((low, high), (from, to)) = (range(&loops[0], i), range(&hole, i));
+			if period > 0.0 {
+				((low - to) / period).ceil() as i32..=((high - from) / period).floor() as i32
+			} else {
+				0..=0
+			}
+		});
+		let placed = x
+			.flat_map(|i| y.clone().map(move |j| [i, j]))
 			.map(|turns| hole.iter().map(|&(n, e)| (n.shifted(turns), e)).collect::<Loop>())
 			.find(|hole| hole.iter().any(|(n, _)| strictly_inside(n.position(), &loops[0])));
 		let Some(placed) = placed else {

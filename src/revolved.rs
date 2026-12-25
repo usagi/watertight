@@ -9,6 +9,7 @@ use crate::face::{BoundaryPoint, FaceMesh, FaceVertex, Failure, bounds, constrai
 use crate::math::{Vec3, atan2, cos, sin};
 use crate::planar::{Loop, Node, Planar, key, snap};
 use crate::tessellate::Options;
+use crate::unroll::{cut_open, divide_evenly, wrap};
 use crate::{Cone, Cylinder, FaceError, Frame};
 use spade::handles::FixedVertexHandle;
 use spade::{Point2, PositionInTriangulation, Triangulation};
@@ -16,8 +17,6 @@ use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
 const MAX_REFINEMENT_ROUNDS: usize = 64;
-/// A boundary segment that turns farther than this cannot be unrolled safely.
-const MAX_UNROLL: f64 = 0.7 * PI;
 
 /// A surface swept by a ruling that turns around the Z axis.
 #[derive(Clone, Copy)]
@@ -159,16 +158,7 @@ fn arrange(surface: &mut Revolved, loops: &[Vec<BoundaryPoint>], options: &Optio
 		let local = Vec3::new(0.0, 0.0, apex * surface.ruling[1]);
 		let id = mesh.add_interior(surface.frame.to_world(local));
 		let count = (TAU / surface.max_turn).ceil().max(4.0);
-		let row = (0..count as u32).map(|i| {
-			(
-				Node {
-					id,
-					base: [f64::from(i) / count * TAU - PI, apex],
-					turn: 0,
-				},
-				None,
-			)
-		});
+		let row = (0..count as u32).map(|i| (Node::new(id, [f64::from(i) / count * TAU - PI, apex]), None));
 		around.insert(0, (1, row.collect()));
 	}
 
@@ -193,13 +183,26 @@ fn arrange(surface: &mut Revolved, loops: &[Vec<BoundaryPoint>], options: &Optio
 			if outer > 0 {
 				return Err(FaceError::OuterLoopCount(outer).into());
 			}
-			let mut loops = vec![cut_open(surface, lower, upper, &closed, mesh)?];
+			// Start in the middle copy, away from the open ends of the band.
+			let is_start = |n: &Node| (-PI..PI).contains(&n.position()[0]);
+			let surface = &*surface;
+			let mut divide = |a: &Node, b: &Node| {
+				// Rulings, which lead to the apex, are straight.
+				let turn = (b.position()[0] - a.position()[0]).abs();
+				let pieces = if surface.is_apex(a) {
+					1.0
+				} else {
+					(turn / surface.max_turn * (1.0 - 1e-9)).ceil()
+				};
+				divide_evenly(a, b, pieces, |base| Node::new(mesh.add_interior(surface.point(base)), base))
+			};
+			let mut loops = vec![cut_open(lower, upper, &closed, [1, 0], &is_start, &mut divide)?];
 			loops.extend(closed);
 			loops
 		}
 		_ => return Err(FaceError::InconsistentWinding.into()),
 	};
-	with_holes(boundary, 4)
+	with_holes(boundary)
 }
 
 fn radius(local: Vec3) -> f64 {
@@ -228,13 +231,12 @@ fn unroll(surface: &Revolved, apex: Option<f64>, points: &[BoundaryPoint], optio
 		let index = (first + i) % points.len();
 		let (point, id) = (&points[index], FaceVertex::Boundary(points[index].id));
 		if let Some(base) = places[index] {
-			let mut turn = 0;
+			let mut node = Node::new(id, base);
 			if let Some((last, edge)) = nodes.last() {
-				turn = last.turn;
-				let step = Node { id, base, turn }.position()[0] - last.position()[0];
-				turn += wrap(step, *edge)?;
+				node.turn = last.turn;
+				node.turn[0] += wrap(node.position()[0] - last.position()[0], *edge)?;
 			}
-			nodes.push((Node { id, base, turn }, Some(point.edge)));
+			nodes.push((node, Some(point.edge)));
 			continue;
 		}
 		let next = places[(index + 1) % points.len()].ok_or(FaceError::Degenerate)?;
@@ -247,7 +249,13 @@ fn unroll(surface: &Revolved, apex: Option<f64>, points: &[BoundaryPoint], optio
 		let count = (span / surface.max_turn).ceil().max(1.0);
 		for j in 0..=count as u32 {
 			let base = [last.base[0] + span * (f64::from(j) / count), y];
-			nodes.push((Node { id, base, turn: last.turn }, None));
+			nodes.push((
+				Node {
+					turn: last.turn,
+					..Node::new(id, base)
+				},
+				None,
+			));
 		}
 		let end = nodes.len() - 1;
 		nodes[end].1 = Some(point.edge);
@@ -255,103 +263,12 @@ fn unroll(surface: &Revolved, apex: Option<f64>, points: &[BoundaryPoint], optio
 	Ok(nodes)
 }
 
-/// Turns to add to the end of a step so that it becomes the short way round.
-fn wrap(step: f64, edge: Option<usize>) -> Result<i32, Failure> {
-	let turn = i32::from(step < -PI) - i32::from(step > PI);
-	if (step + f64::from(turn) * TAU).abs() > MAX_UNROLL {
-		return Err(Failure::Refine(edge.into_iter().collect(), FaceError::IntersectingBoundary));
-	}
-	Ok(turn)
-}
-
 /// Number of turns a loop makes around a periodic surface.
 fn winding(l: &Loop) -> Result<i32, Failure> {
 	let (last, edge) = l[l.len() - 1];
 	let first = l[0].0;
 	let step = Node { turn: last.turn, ..first }.position()[0] - last.position()[0];
-	Ok(last.turn + wrap(step, edge)? - first.turn)
-}
-
-/// Cuts a band around the surface along existing vertices, so that it becomes
-/// a single polygon one turn wide.
-///
-/// The cut follows edges of a triangulation of several copies of the band, so
-/// it cannot cross the boundary, even if holes are in the way.
-fn cut_open(surface: &Revolved, lower: &Loop, upper: &Loop, holes: &[Loop], mesh: &mut FaceMesh) -> Result<Loop, Failure> {
-	const COPIES: std::ops::RangeInclusive<i32> = -2..=2;
-	let mut band = Planar::default();
-	let mut chains: Vec<(usize, Loop)> = Vec::new();
-	for (owner, l) in [lower, upper].into_iter().chain(holes).enumerate() {
-		let turns = [1, -1].get(owner).copied().unwrap_or(0);
-		for copy in COPIES {
-			let mut chain: Loop = l.iter().map(|&(n, e)| (n.shifted(copy), e)).collect();
-			chain.push((l[0].0.shifted(copy + turns), None));
-			chains.push((owner, chain));
-		}
-	}
-	let mut nodes: BTreeMap<usize, (usize, Node)> = BTreeMap::new();
-	// A flat rim is a single straight line here, and inserting into a triangulation
-	// without any area takes linear time. One vertex of every chain avoids that.
-	for (_, chain) in &chains {
-		band.insert(chain[0].0, None)?;
-	}
-	for (owner, chain) in &chains {
-		band.insert_loop(chain)?;
-		for (node, _) in chain {
-			nodes.insert(band.find(node)?.index(), (*owner, *node));
-		}
-	}
-	for (_, chain) in &chains {
-		for pair in chain.windows(2) {
-			band.constrain(&pair[0].0, &pair[1].0, pair[0].1)?;
-		}
-	}
-	let path = band.shortest_path(&nodes).ok_or(FaceError::NoCut)?;
-
-	let mut cut: Vec<Node> = vec![path[0]];
-	for pair in path.windows(2) {
-		let ([ax, ay], [bx, by]) = (pair[0].position(), pair[1].position());
-		// Rulings, which lead to the apex, are straight, and hole edges are fixed.
-		let fixed = surface.is_apex(&pair[0]) || band.is_constraint(&pair[0], &pair[1]);
-		let pieces = if fixed {
-			1.0
-		} else {
-			((bx - ax).abs() / surface.max_turn * (1.0 - 1e-9)).ceil().max(1.0)
-		};
-		for i in 1..pieces as usize {
-			let t = i as f64 / pieces;
-			let base = [ax + (bx - ax) * t, ay + (by - ay) * t];
-			cut.push(Node {
-				id: mesh.add_interior(surface.point(base)),
-				base,
-				turn: 0,
-			});
-		}
-		cut.push(pair[1]);
-	}
-
-	let (first, last) = (cut[0], cut[cut.len() - 1]);
-	let mut polygon = walk(lower, 1, first);
-	polygon.extend(cut[..cut.len() - 1].iter().map(|n| (n.shifted(1), None)));
-	polygon.extend(walk(upper, -1, last.shifted(1)));
-	polygon.extend(cut[1..].iter().rev().map(|n| (*n, None)));
-	Ok(polygon)
-}
-
-/// The nodes of a loop from `start` once around, without the closing node.
-fn walk(l: &Loop, turns: i32, start: Node) -> Loop {
-	let first = l
-		.iter()
-		.position(|(n, _)| (n.id, n.base[0].to_bits()) == (start.id, start.base[0].to_bits()))
-		.unwrap_or(0);
-	let offset = start.turn - l[first].0.turn;
-	(0..l.len())
-		.map(|i| {
-			let index = first + i;
-			let (node, edge) = l[index % l.len()];
-			(node.shifted(offset + if index < l.len() { 0 } else { turns }), edge)
-		})
-		.collect()
+	Ok(last.turn[0] + wrap(step, edge)? - first.turn[0])
 }
 
 /// Splits inner edges until the triangles are close enough to the surface.
@@ -388,7 +305,7 @@ fn refine(planar: &mut Planar, surface: &Revolved, mesh: &mut FaceMesh) -> Resul
 			};
 			if free {
 				let id = mesh.add_interior(surface.point(base));
-				planar.insert(Node { id, base, turn: 0 }, Some(near))?;
+				planar.insert(Node::new(id, base), Some(near))?;
 				progress = true;
 			}
 		}
@@ -453,11 +370,7 @@ mod tests {
 			surface.origin = 0.0;
 			surface.scale = 1.0;
 			surface.angular_tolerance = PI / 2.0;
-			let node = |x: f64, y: f64| Node {
-				id: FaceVertex::Interior(0),
-				base: [x, y],
-				turn: 0,
-			};
+			let node = |x: f64, y: f64| Node::new(FaceVertex::Interior(0), [x, y]);
 			for (turn, length) in [(0.3, 0.0), (0.3, 2.0), (1.2, 0.4), (0.01, 5.0)] {
 				let (a, b) = (surface.point([0.2, 0.0]), surface.point([0.2 + turn, length]));
 				let distance = |i: u32| Surface::Cone(cone).distance(a + (b - a) * (f64::from(i) / 10000.0));

@@ -1,7 +1,7 @@
 use crate::curve::Curve;
 use crate::edge::sample;
 use crate::face::{BoundaryPoint, FaceMesh, FaceVertex, Failure, triangulate};
-use crate::{Brep, Coedge, Error, Face, Mesh, Surface, TopologyError, Vec3, WatertightMesh};
+use crate::{Brep, Coedge, Error, Face, Mesh, Surface, TopologyError, Vec3, WatertightMesh, torus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
@@ -105,15 +105,22 @@ pub fn tessellate(brep: &Brep, options: &Options) -> Result<WatertightMesh, Erro
 
 /// The accuracy to sample every edge with.
 ///
-/// Triangles on a sphere need vertices inside the face. If the boundary used up
-/// the whole tolerance, some of them would have to lie right next to it, which
-/// bends the rim. Segments shorter by a factor of √2 leave enough room.
+/// Triangles on doubly curved surfaces need vertices inside the face. If the
+/// boundary used up the whole tolerance, some of them would have to lie right
+/// next to it, which bends the rim. Shorter segments leave enough room.
 fn edge_options(brep: &Brep, options: &Options) -> Vec<Options> {
 	let mut accuracy = vec![*options; brep.edges.len()];
-	for face in brep.faces.iter().filter(|f| matches!(f.surface, Surface::Sphere(_))) {
+	for face in &brep.faces {
+		// The factor for the length, and the tolerance times its square.
+		let (length, chord) = match &face.surface {
+			Surface::Sphere(_) => (FRAC_1_SQRT_2, options.chord_tolerance * 0.5),
+			Surface::Torus(s) => (0.5, torus::chord_tolerance(s, options) * 0.25),
+			Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) => continue,
+		};
 		for c in face.loops.iter().flatten() {
-			accuracy[c.edge].chord_tolerance = options.chord_tolerance * 0.5;
-			accuracy[c.edge].angular_tolerance = options.angular_tolerance * FRAC_1_SQRT_2;
+			let edge = &mut accuracy[c.edge];
+			edge.chord_tolerance = edge.chord_tolerance.min(chord);
+			edge.angular_tolerance = edge.angular_tolerance.min(options.angular_tolerance * length);
 		}
 	}
 	accuracy
