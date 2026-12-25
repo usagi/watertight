@@ -1,16 +1,17 @@
 //! Repairs and rebuilds STL files and prints one line for each:
-//! file, triangles, result of `repair`, result of `remesh`.
+//! file, triangles, results of `repair`, of `remesh`, and of `simplify` after that.
 //!
 //! `cargo run --release -- FILE...`
 //!
 //! `TOLERANCE` and `CELL` set the tolerance and the cell size as parts of the size
-//! of the mesh, by default 0.000001 and 0.01. `OUT=DIRECTORY` saves the results.
+//! of the mesh, by default 0.000001 and 0.01.
+//! `SIMPLIFY` is the tolerance of `simplify`, by default 0.0001. `OUT=DIRECTORY` saves the results.
 
 use std::fmt::Write as _;
 use std::panic::catch_unwind;
 use std::path::Path;
 use std::time::Instant;
-use watertight::{Error, Mesh, RemeshOptions, RepairOptions, Vec3, remesh, repair};
+use watertight::{Error, Mesh, RemeshOptions, RepairOptions, SimplifyOptions, Vec3, remesh, repair, simplify};
 
 fn main() {
 	let setting = |name: &str, default: f64| std::env::var(name).ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(default);
@@ -85,7 +86,31 @@ fn main() {
 				)
 			}
 		};
-		println!("{name}\t{}\t{first}\t{second}", mesh.triangles.len());
+		let third = rebuilt.ok().and_then(Result::ok).map_or_else(String::new, |rebuilt| {
+			let start = Instant::now();
+			let simpler = catch_unwind(|| simplify(&rebuilt, &SimplifyOptions::new(size * setting("SIMPLIFY", 1e-4))));
+			let time = start.elapsed().as_secs_f64() * 1e3;
+			match &simpler {
+				Err(_) => "PANIC".into(),
+				Ok(Err(e)) => format!("{} ({time:.0} ms)", short(e)),
+				Ok(Ok(m)) => {
+					save("simplified", m.mesh());
+					let crossing = if m.mesh().self_intersections(1).is_empty() {
+						"ok"
+					} else {
+						"CROSSING"
+					};
+					let r = m.report();
+					format!(
+						"{crossing} ({time:.0} ms) volume {:.6e}, euler {}, {} triangles",
+						r.volume,
+						r.euler_characteristic(),
+						r.triangles
+					)
+				}
+			}
+		});
+		println!("{name}\t{}\t{first}\t{second}\t{third}", mesh.triangles.len());
 	}
 }
 
