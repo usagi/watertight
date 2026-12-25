@@ -2,9 +2,15 @@
 
 Deterministic, watertight tessellation of boundary representations (B-rep) in pure Rust.
 
-> **Status:** early reference implementation. Not published yet; the API will change.
+> **Status:** early release. It favours correctness over speed, and the API may change between 0.x versions.
 
 `watertight` turns a solid made of faces, edges and vertices into a closed triangle mesh. It does not read files: STEP, IFC, DWG and other importers build a `Brep` in memory and pass it in.
+
+## Install
+
+```sh
+cargo add watertight
+```
 
 ## How it works
 
@@ -46,6 +52,10 @@ NURBS surfaces may be closed in one or both directions, may shrink to a point al
 ```sh
 cargo run --release --example export_obj -- pockets 0.01 > pockets.obj
 ```
+
+## Checked against real files
+
+[`lab/step-check`](https://github.com/usagi/watertight/tree/main/lab/step-check) tessellates the solids of STEP files and reports the result for each. It is a test tool, not part of the crate.
 
 ## License
 
