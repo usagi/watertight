@@ -51,15 +51,15 @@ impl Field {
 	}
 
 	/// Takes longer to prepare, but `contains` is far quicker and more accurate.
-	pub fn for_many_points(mesh: &Mesh) -> Self {
-		let field = Self::new(mesh, mesh.triangles.iter().copied());
+	pub fn for_many_points(triangles: Vec<Triangle>) -> Self {
+		let field = Self::of(triangles);
 		Self {
 			closed: Closed::new(&field.triangles),
 			..field
 		}
 	}
 
-	fn of(triangles: Vec<Triangle>) -> Self {
+	pub fn of(triangles: Vec<Triangle>) -> Self {
 		let tree = tree(&triangles);
 		let mut field = Self {
 			triangles,
@@ -174,6 +174,11 @@ impl Field {
 		planes
 	}
 
+	/// Calls `visit` for all triangles whose boxes overlap another one.
+	pub fn visit(&self, bounds: &Bounds, visit: impl FnMut(u32)) {
+		self.tree.query(bounds, visit);
+	}
+
 	/// Whether any triangle is within a distance of a point.
 	pub fn is_near(&self, p: Vec3, distance: f64) -> bool {
 		let mut found = false;
@@ -268,7 +273,7 @@ fn along(p: Vec3, axis: usize) -> (Coord<f64>, f64) {
 
 /// Triangles that close all holes, whatever their shape, for one simple loop of open
 /// edges after the other. Where only the corners of neighbours do not match, these are tiny.
-fn lids(triangles: &[Triangle]) -> Vec<Triangle> {
+pub(crate) fn lids(triangles: &[Triangle]) -> Vec<Triangle> {
 	let bits = |p: Vec3| {
 		let p = p.canonical();
 		[p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
@@ -420,7 +425,7 @@ mod tests {
 		meshes[4].triangles.remove(11);
 		meshes[4].triangles.remove(0);
 		for (n, mesh) in meshes.iter().enumerate() {
-			let field = Field::for_many_points(mesh);
+			let field = Field::for_many_points(Field::new(mesh, mesh.triangles.iter().copied()).triangles);
 			let closed = field.closed.as_ref().expect("there are few lids");
 			assert_eq!(closed.lids.is_some(), ![0, 3].contains(&n));
 			for i in 0..1000 {
@@ -436,7 +441,7 @@ mod tests {
 	#[test]
 	fn rays_through_edges_do_not_count() {
 		let mesh = cube();
-		let field = Field::for_many_points(&mesh);
+		let field = Field::for_many_points(Field::new(&mesh, mesh.triangles.iter().copied()).triangles);
 		let closed = field.closed.as_ref().expect("it is closed");
 		// Along every axis there is a diagonal, or the point is on the surface.
 		assert_eq!(closed.winding(Vec3::new(0.5, 0.5, 0.5)), None);

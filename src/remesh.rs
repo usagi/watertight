@@ -10,6 +10,9 @@
 //! walls and at sharp edges that just reach through, the edge gets a corner in between
 //! and all tetrahedra around it are divided. They still fill space.
 //!
+//! Sheets that enclose nothing can get a thickness. That only changes what counts as
+//! inside, see `shape.rs`.
+//!
 //! Sharp edges come back in the same spirit. Where one passes through the side between
 //! two tetrahedra, both of them bend their surface at the same point there, and a
 //! corner becomes a vertex inside its tetrahedron. The outline of the surface within a
@@ -19,7 +22,7 @@
 use crate::lookup::{Known, Lookup};
 use crate::math::{Vec3, segment_distance};
 use crate::repair::oriented;
-use crate::winding::Field;
+use crate::shape::{Shape, Source};
 use crate::{Error, Mesh, Unrepaired, WatertightMesh};
 use std::collections::BTreeSet;
 
@@ -65,6 +68,17 @@ pub struct RemeshOptions {
 	/// Whether to verify that the result does not touch itself. By construction it
 	/// does not; the check is a safeguard against rounding errors. On by default.
 	pub check_self_intersection: bool,
+	/// Thickness for parts that are only sheets, such as cloth, hair and paper. If it is
+	/// zero, as by default, they vanish wherever they enclose nothing.
+	///
+	/// Everything within half of this distance of a sheet becomes solid, with round
+	/// borders. Connected triangles are a sheet if closing their openings would take more
+	/// than a tenth of their own area, or if they are closed but much thinner than this.
+	/// So a skirt or a sleeve stays hollow, while smaller holes in a body are filled.
+	///
+	/// This may be less than the size of the cubes, except for hairs and other parts that
+	/// are thin in two directions. They need at least about that size to stay in one piece.
+	pub thickness: f64,
 }
 
 impl RemeshOptions {
@@ -74,6 +88,7 @@ impl RemeshOptions {
 		Self {
 			cell,
 			check_self_intersection: true,
+			thickness: 0.0,
 		}
 	}
 }
@@ -83,7 +98,8 @@ impl RemeshOptions {
 /// The triangles may have holes, cross each other, overlap, or not be connected at
 /// all. Parts that overlap are united. Triangles that share edges are made to agree
 /// about the outside; separate patches that face the wrong way count as holes.
-/// Surfaces that enclose nothing, such as single sheets, vanish.
+/// Surfaces that enclose nothing, such as single sheets, vanish unless they get a
+/// [thickness](RemeshOptions::thickness).
 ///
 /// Every new vertex lies on the input where that is possible. Sharp edges are kept,
 /// including those where parts cross each other, and so are most corners. The old
@@ -97,10 +113,13 @@ pub fn remesh(mesh: &Mesh, options: &RemeshOptions) -> Result<WatertightMesh, Er
 	if !(options.cell > 0.0 && options.cell.is_finite()) {
 		return Err(Error::InvalidOptions("the cell size must be positive and finite"));
 	}
+	if !(options.thickness >= 0.0 && options.thickness.is_finite()) {
+		return Err(Error::InvalidOptions("the thickness must be non-negative and finite"));
+	}
 	mesh.validate()?;
 	// Patches that face different ways would cancel each other out.
-	let mesh = &oriented(mesh);
-	let mut lattice = Lattice::new(mesh, options.cell)?;
+	let (mesh, cancelled) = &oriented(mesh);
+	let mut lattice = Lattice::new(mesh, cancelled, options)?;
 	let mut triangles = Vec::new();
 	let mut bends: Lookup<[u32; 3], Bends> = Lookup::default();
 	let cells = lattice.active_cells(mesh)?;
@@ -117,7 +136,7 @@ pub fn remesh(mesh: &Mesh, options: &RemeshOptions) -> Result<WatertightMesh, Er
 		});
 	}
 	result.triangles = triangles;
-	if result.triangles.is_empty() || mesh.triangles.is_empty() {
+	if result.triangles.is_empty() {
 		return Err(Unrepaired::Empty.into());
 	}
 	let result = WatertightMesh::new(result, Vec::new())?;
@@ -160,7 +179,7 @@ enum Passage {
 struct Lattice {
 	origin: Vec3,
 	cell: f64,
-	field: Field,
+	shape: Shape,
 	corners: Vec<Corner>,
 	numbers: Lookup<Node, u32>,
 	passages: Lookup<Edge, Passage>,
@@ -171,8 +190,15 @@ struct Lattice {
 }
 
 impl Lattice {
-	fn new(mesh: &Mesh, cell: f64) -> Result<Self, Error> {
-		let used = || mesh.triangles.iter().flatten().map(|&v| mesh.positions[v as usize]);
+	fn new(mesh: &Mesh, cancelled: &[[u32; 3]], options: &RemeshOptions) -> Result<Self, Error> {
+		let cell = options.cell;
+		let used = || {
+			mesh.triangles
+				.iter()
+				.chain(cancelled)
+				.flatten()
+				.map(|&v| mesh.positions[v as usize])
+		};
 		let low = used().fold(Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), |m, p| {
 			Vec3::new(m.x.min(p.x), m.y.min(p.y), m.z.min(p.z))
 		});
@@ -185,7 +211,7 @@ impl Lattice {
 		Ok(Self {
 			origin,
 			cell,
-			field: Field::for_many_points(mesh),
+			shape: Shape::new(mesh, cancelled, options.thickness),
 			corners: Vec::new(),
 			numbers: Lookup::default(),
 			passages: Lookup::default(),
@@ -210,7 +236,7 @@ impl Lattice {
 	fn add_corner(&mut self, position: Vec3, level: u32) -> u32 {
 		self.corners.push(Corner {
 			position,
-			inside: self.field.contains(position),
+			inside: self.shape.contains(position),
 			level,
 		});
 		self.corners.len() as u32 - 1
@@ -237,6 +263,7 @@ impl Lattice {
 		for t in &mesh.triangles {
 			self.cover(t.map(|v| mesh.positions[v as usize]), &mut seen)?;
 		}
+		self.cover_sheets(&mut seen)?;
 		let mut queue: Vec<Node> = seen.iter().copied().collect();
 		// The table has no order of its own.
 		queue.sort_unstable();
@@ -271,6 +298,29 @@ impl Lattice {
 		}
 		active.sort_unstable();
 		Ok(active)
+	}
+
+	/// Adds the cubes around the surfaces of sheets, which keep a distance from them.
+	fn cover_sheets(&self, cells: &mut Known<Node>) -> Result<(), Error> {
+		let (sheets, radius) = self.shape.sheets();
+		let reach = (radius / self.cell).ceil();
+		if reach > 1e3 {
+			return Err(Error::TooManyCells);
+		}
+		let mut middle = Known::default();
+		for t in sheets {
+			self.cover(*t, &mut middle)?;
+		}
+		let around = -(reach as i32)..=reach as i32;
+		for [x, y, z] in middle {
+			for (i, j) in around.clone().flat_map(|i| around.clone().map(move |j| (i, j))) {
+				cells.extend(around.clone().map(|k| [x + i, y + j, z + k]));
+				if cells.len() > MAX_CELLS {
+					return Err(Error::TooManyCells);
+				}
+			}
+		}
+		Ok(())
 	}
 
 	/// Adds the cubes around a triangle, by dividing it until the pieces are small.
@@ -328,7 +378,7 @@ impl Lattice {
 		if is_last && start == end {
 			return Passage::None;
 		}
-		let crossings = self.field.crossings(from, to);
+		let crossings = self.shape.crossings(from, to);
 		if crossings.is_empty() {
 			if start == end {
 				return Passage::None;
@@ -337,7 +387,7 @@ impl Lattice {
 			let (mut low, mut high) = (0.0, 1.0);
 			for _ in 0..HALVINGS {
 				let middle = (low + high) * 0.5;
-				if self.field.contains(at(middle)) == start {
+				if self.shape.contains(at(middle)) == start {
 					low = middle;
 				} else {
 					high = middle;
@@ -346,16 +396,16 @@ impl Lattice {
 			return Passage::Vertex(self.add_vertex(at((low + high) * 0.5)));
 		}
 		// The crossings at which the side really changes.
-		let mut changes: Vec<(f64, u32)> = Vec::new();
+		let mut changes: Vec<(f64, Source)> = Vec::new();
 		let mut side = start;
-		for (i, &(t, triangle)) in crossings.iter().enumerate() {
+		for (i, &(t, source)) in crossings.iter().enumerate() {
 			let next = match crossings.get(i + 1) {
 				None => end,
-				Some(&(u, _)) if u - t > THIN => self.field.contains(at((t + u) * 0.5)),
+				Some(&(u, _)) if u - t > THIN => self.shape.contains(at((t + u) * 0.5)),
 				Some(_) => side,
 			};
 			if next != side {
-				changes.push((t, triangle));
+				changes.push((t, source));
 				side = next;
 				if is_last {
 					break;
@@ -363,7 +413,7 @@ impl Lattice {
 			}
 		}
 		if !is_last {
-			let middle = |w: &[(f64, u32)]| (w[0].0 + w[1].0) * 0.5;
+			let middle = |w: &[(f64, Source)]| (w[0].0 + w[1].0) * 0.5;
 			let widest = changes
 				.windows(2)
 				.filter(|w| (APART..=1.0 - APART).contains(&middle(w)))
@@ -376,11 +426,11 @@ impl Lattice {
 		if start == end {
 			return Passage::None;
 		}
-		let Some(&(t, triangle)) = changes.first() else {
+		let Some(&(t, source)) = changes.first() else {
 			return Passage::None;
 		};
 		let vertex = self.add_vertex(at(t.clamp(MARGIN, 1.0 - MARGIN)));
-		self.planes[vertex as usize] = self.field.normal(triangle).map(|normal| (at(t), normal));
+		self.planes[vertex as usize] = self.shape.normal(source, at(t)).map(|normal| (at(t), normal));
 		Passage::Vertex(vertex)
 	}
 
@@ -486,7 +536,7 @@ impl Lattice {
 			let along = paths[i][1..]
 				.iter()
 				.flat_map(|&a| others.clone().map(move |&b| (at(a) + at(b)) * 0.5));
-			along.into_iter().find(|&p| self.field.is_near(p, NEAR * self.cell)).or_else(|| {
+			along.into_iter().find(|&p| self.shape.is_near(p, NEAR * self.cell)).or_else(|| {
 				let all: Vec<u32> = paths.iter().flatten().copied().collect();
 				Some(all.iter().fold(Vec3::default(), |sum, &v| sum + at(v)) * (1.0 / all.len() as f64))
 			})
@@ -506,13 +556,13 @@ impl Lattice {
 			};
 		}
 		let corners = side.map(|c| self.position(c));
-		for r in self.field.planes_through(&corners, SMOOTH) {
+		for r in self.shape.planes_through(&corners, SMOOTH) {
 			if let (Some(a), Some(b)) = (self.bend(side, p, r), self.bend(side, r, q))
 				&& is_simple(
 					[self.vertices[v as usize], a, b, self.vertices[w as usize]],
 					NEAR * NEAR * self.cell,
 				)
-				&& self.field.is_near((a + b) * 0.5, NEAR * self.cell)
+				&& self.shape.is_near((a + b) * 0.5, NEAR * self.cell)
 			{
 				return Bends {
 					vertices: vec![self.add_vertex(a), self.add_vertex(b)],
@@ -535,7 +585,7 @@ impl Lattice {
 		let point = p + u * ((q - p).cross(v).dot(normal) / u.cross(v).dot(normal));
 		// This also refuses what is not a number, if the planes do not meet there.
 		let inside = is_within(point, &[a, b, c], MARGIN);
-		(inside && self.field.is_near(point, NEAR * self.cell)).then_some(point)
+		(inside && self.shape.is_near(point, NEAR * self.cell)).then_some(point)
 	}
 
 	/// The corner within a tetrahedron, also if one of its planes only passes through
@@ -545,7 +595,7 @@ impl Lattice {
 			let sides = sides(tetrahedron).map(|side| side.map(|c| self.position(c)));
 			sides
 				.iter()
-				.flat_map(|side| self.field.planes_through(side, SMOOTH))
+				.flat_map(|side| self.shape.planes_through(side, SMOOTH))
 				.find_map(|plane| {
 					planes.push(plane);
 					let found = self.tip(tetrahedron, &planes, planes.len() - 1);
@@ -573,7 +623,7 @@ impl Lattice {
 			let normal = (b - a).cross(c - a);
 			(point - a).dot(normal) / (corners[i] - a).dot(normal) > MARGIN
 		});
-		(inside && self.field.is_near(point, NEAR * self.cell)).then_some(point)
+		(inside && self.shape.is_near(point, NEAR * self.cell)).then_some(point)
 	}
 }
 

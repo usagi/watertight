@@ -32,6 +32,7 @@ mod planar;
 mod remesh;
 mod repair;
 mod revolved;
+mod shape;
 mod simplify;
 mod sphere;
 mod surface;

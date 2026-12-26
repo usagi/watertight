@@ -428,7 +428,8 @@ fn check_garbage(part: usize) {
 			continue;
 		}
 		let cell = if case < 30 { 0.19 } else { 0.38 };
-		match remesh(&Mesh { positions, triangles }, &RemeshOptions::new(cell)) {
+		let mesh = Mesh { positions, triangles };
+		match remesh(&mesh, &RemeshOptions::new(cell)) {
 			Ok(mesh) => {
 				assert_sound("garbage", &mesh);
 				assert!(mesh.report().volume > 0.0);
@@ -436,6 +437,12 @@ fn check_garbage(part: usize) {
 			}
 			Err(e) => assert_eq!(e, Error::Unrepaired(Unrepaired::Empty), "{case}"),
 		}
+		// With a thickness, something always remains.
+		let options = RemeshOptions {
+			thickness: 0.05,
+			..RemeshOptions::new(cell)
+		};
+		assert_sound("thick garbage", &remesh(&mesh, &options).unwrap());
 	}
 	assert!(rebuilt > 10, "{rebuilt}");
 }
@@ -543,6 +550,116 @@ fn shallow_overlaps_are_merged() {
 	assert!((volume(repaired.mesh.mesh()) - 2.0).abs() < 1e-4);
 }
 
+/// A sheet of n by n squares above the unit square.
+fn sheet(n: u32, height: impl Fn(f64, f64) -> f64) -> Mesh {
+	let at = |i: u32| f64::from(i) / f64::from(n);
+	let mut mesh = Mesh::default();
+	for (i, j) in (0..=n).flat_map(|i| (0..=n).map(move |j| (i, j))) {
+		mesh.positions.push(Vec3::new(at(i), at(j), height(at(i), at(j))));
+	}
+	for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
+		let k = i * (n + 1) + j;
+		mesh.triangles.extend([[k, k + n + 1, k + n + 2], [k, k + n + 2, k + 1]]);
+	}
+	mesh
+}
+
+fn wave(x: f64, y: f64) -> f64 {
+	x * (x - 0.4) * (x - 0.9) * 6.0 + y * y * 0.3
+}
+
+#[test]
+fn sheets_get_a_thickness() {
+	let mut random = Random(11);
+	let flat = sheet(1, |_, _| 0.0);
+	// Both layers of a bag that is empty: closed, but flat.
+	let mut bag = flat.clone();
+	bag.triangles.extend(flat.triangles.iter().map(|t| [t[1], t[0], t[2]]));
+	// Neighbours that do not agree about the outside.
+	let mut confused = sheet(4, |_, _| 0.0);
+	for i in [1, 6, 7, 20] {
+		confused.triangles[i].swap(0, 1);
+	}
+	for (name, mesh) in [("flat", flat), ("bag", bag), ("confused", unshared(&confused))] {
+		let mesh = turned(&mesh, &mut random);
+		// Thicker than a cell, thinner, and far thinner.
+		for (thickness, cell) in [(0.2, 0.04), (0.03, 0.05), (0.002, 0.05)] {
+			let options = RemeshOptions {
+				thickness,
+				..RemeshOptions::new(cell)
+			};
+			let rebuilt = remesh(&mesh, &options).unwrap();
+			assert_sound(name, &rebuilt);
+			let r = rebuilt.report();
+			assert_eq!(r.euler_characteristic(), 2, "{name} {thickness}");
+			// The sides are half cylinders, and the corners make up a ball.
+			let h: f64 = thickness * 0.5;
+			let expected = thickness + 2.0 * PI * h * h + 4.0 / 3.0 * PI * h * h * h;
+			let ratio = r.volume / expected;
+			assert!((0.9..1.03).contains(&ratio), "{name} {thickness}: {ratio}");
+		}
+		assert_eq!(remesh(&mesh, &RemeshOptions::new(0.05)), Err(Error::Unrepaired(Unrepaired::Empty)));
+	}
+}
+
+#[test]
+fn folds_and_curves_have_no_gaps() {
+	let fold = |x: f64, _: f64| (x - 0.5).abs() * 4.0;
+	let mut random = Random(12);
+	for (name, mesh) in [("fold", sheet(2, fold)), ("wave", sheet(24, wave))] {
+		let area: f64 = mesh
+			.triangles
+			.iter()
+			.map(|t| t.map(|v| mesh.positions[v as usize]))
+			.map(|[a, b, c]| (b - a).cross(c - a).length() * 0.5)
+			.sum();
+		let options = RemeshOptions {
+			thickness: 0.02,
+			..RemeshOptions::new(0.03)
+		};
+		let rebuilt = remesh(&turned(&mesh, &mut random), &options).unwrap();
+		assert_sound(name, &rebuilt);
+		assert_eq!(rebuilt.report().euler_characteristic(), 2, "{name}");
+		let ratio = rebuilt.report().volume / (area * 0.02);
+		assert!((0.95..1.08).contains(&ratio), "{name}: {ratio}");
+	}
+}
+
+#[test]
+fn solids_stay_the_same_next_to_sheets() {
+	let options = RemeshOptions {
+		thickness: 0.04,
+		..RemeshOptions::new(0.07)
+	};
+	// Nothing changes without a sheet: neither for a wall between two solids, nor if
+	// some triangles are missing.
+	let mut pair = cubes(&[[0, 0, 0]]);
+	let other = cubes(&[[1, 0, 0]]);
+	let first = pair.positions.len() as u32;
+	pair.positions.extend(other.positions);
+	pair.triangles.extend(other.triangles.iter().map(|t| t.map(|v| v + first)));
+	assert_eq!(remesh(&pair, &options), remesh(&pair, &RemeshOptions::new(0.07)));
+	let ball = tessellate(&ball(HOME, 1.0).0, &Options::new(0.002)).unwrap().into_mesh();
+	let mut open = ball.clone();
+	open.triangles.truncate(ball.triangles.len() - 20);
+	assert_eq!(remesh(&open, &options), remesh(&open, &RemeshOptions::new(0.07)));
+	// A sheet that starts inside the ball becomes one part with it.
+	let mut both = ball.clone();
+	let first = both.positions.len() as u32;
+	let flag = sheet(1, |_, _| 0.0);
+	both.positions.extend(flag.positions.iter().map(|&p| p * 2.0));
+	both.triangles.extend(flag.triangles.iter().map(|t| t.map(|v| v + first)));
+	let rebuilt = remesh(&both, &options).unwrap();
+	assert_sound("flag", &rebuilt);
+	assert_eq!(rebuilt.report().euler_characteristic(), 2);
+	let expected = 4.0 / 3.0 * PI + (4.0 - PI / 4.0) * 0.04;
+	assert!(
+		(rebuilt.report().volume / expected - 1.0).abs() < 0.02,
+		"{}",
+		rebuilt.report().volume
+	);
+}
+
 #[test]
 fn rebuilding_does_not_depend_on_the_orientation() {
 	let mut random = Random(12);
@@ -564,6 +681,13 @@ fn unusable_sizes_are_refused() {
 	let mesh = meshes(0.1).remove(0).1;
 	for cell in [0.0, -1.0, f64::NAN, f64::INFINITY] {
 		assert!(matches!(remesh(&mesh, &RemeshOptions::new(cell)), Err(Error::InvalidOptions(_))));
+	}
+	for thickness in [-1.0, f64::NAN, f64::INFINITY] {
+		let options = RemeshOptions {
+			thickness,
+			..RemeshOptions::new(0.1)
+		};
+		assert!(matches!(remesh(&mesh, &options), Err(Error::InvalidOptions(_))));
 	}
 	assert_eq!(remesh(&mesh, &RemeshOptions::new(1e-9)), Err(Error::TooManyCells));
 	assert_eq!(remesh(&mesh, &RemeshOptions::new(50.0)), Err(Error::Unrepaired(Unrepaired::Empty)));
@@ -606,9 +730,9 @@ fn distance(from: &Mesh, to: &Mesh, allowed: f64) -> f64 {
 	largest
 }
 
-#[test]
-fn simpler_meshes_stay_within_the_tolerance() {
-	for (name, mesh) in meshes(0.01) {
+/// Simplifies every third of the solids.
+fn check_simpler(part: usize) {
+	for (name, mesh) in meshes(0.01).into_iter().skip(part).step_by(3) {
 		let rebuilt = remesh(&mesh, &RemeshOptions::new(0.2)).unwrap();
 		let mut last = rebuilt.report().triangles;
 		for tolerance in [0.0, 1e-3, 1e-2, 5e-2] {
@@ -631,6 +755,21 @@ fn simpler_meshes_stay_within_the_tolerance() {
 			rebuilt.report().triangles
 		);
 	}
+}
+
+#[test]
+fn simpler_meshes_stay_within_the_tolerance_1() {
+	check_simpler(0);
+}
+
+#[test]
+fn simpler_meshes_stay_within_the_tolerance_2() {
+	check_simpler(1);
+}
+
+#[test]
+fn simpler_meshes_stay_within_the_tolerance_3() {
+	check_simpler(2);
 }
 
 #[test]
@@ -706,6 +845,17 @@ fn fingerprints_match_on_every_platform() {
 			simpler.mesh().fingerprint()
 		));
 	}
+	let options = RemeshOptions {
+		thickness: 0.03,
+		..RemeshOptions::new(0.04)
+	};
+	let rebuilt = remesh(&turned(&sheet(12, wave), &mut random), &options).unwrap();
+	let simpler = simplify(&rebuilt, &SimplifyOptions::new(1e-3)).unwrap();
+	actual.push(format!(
+		"wave sheet {:016x} {:016x}",
+		rebuilt.mesh().fingerprint(),
+		simpler.mesh().fingerprint()
+	));
 	let expected = include_str!("repair-fingerprints.txt");
 	assert_eq!(actual.join("\n"), expected.trim_end(), "\nactual:\n{}\n", actual.join("\n"));
 }

@@ -42,6 +42,13 @@ let rebuilt = watertight::remesh(&mesh, &watertight::RemeshOptions::new(0.05))?;
 
 Triangles that share edges are made to agree about which side is the outside. For `remesh`, separate patches that face the wrong way count as holes.
 
+Cloth, ribbons and paper are often modelled as sheets that enclose nothing. `remesh` drops them, unless they get a thickness. Sleeves and skirts then stay hollow:
+
+```rust,ignore
+let options = watertight::RemeshOptions { thickness: 0.01, ..watertight::RemeshOptions::new(0.05) };
+let clothed = watertight::remesh(&mesh, &options)?;
+```
+
 Repairs are never silent: `repair` returns a list of its changes, and an unchanged mesh keeps its exact values.
 
 ## Fewer triangles

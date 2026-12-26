@@ -113,17 +113,19 @@ fn attempt(mesh: &Mesh, options: &RepairOptions, everywhere: bool) -> Result<Rep
 	work.finish(options)
 }
 
-/// The triangles with a common orientation, as far as they are connected.
-pub(crate) fn oriented(mesh: &Mesh) -> Mesh {
+/// The triangles with a common orientation, as far as they are connected, and those
+/// that cancelled each other out, each of them once.
+pub(crate) fn oriented(mesh: &Mesh) -> (Mesh, Vec<[u32; 3]>) {
 	let mut work = Work::new(mesh);
 	work.merge_vertices(0.0, true);
-	work.remove_doubled();
+	let cancelled = work.remove_doubled();
 	// Without the strict check this cannot fail; what remains is for the winding number.
 	let _ = work.orient(false);
-	Mesh {
+	let mesh = Mesh {
 		positions: work.positions,
 		triangles: work.triangles,
-	}
+	};
+	(mesh, cancelled)
 }
 
 struct Work {
@@ -241,8 +243,8 @@ impl Work {
 	}
 
 	/// Of several triangles with the same corners, those that face each other cancel
-	/// out, and one of the rest stays.
-	fn remove_doubled(&mut self) {
+	/// out, and one of the rest stays. Returns the corners of those of which none stays.
+	fn remove_doubled(&mut self) -> Vec<Triangle> {
 		let mut balance: BTreeMap<Triangle, i32> = BTreeMap::new();
 		let sorted = |t: &Triangle| {
 			let mut s = *t;
@@ -255,6 +257,7 @@ impl Work {
 			let (key, sign) = sorted(t);
 			*balance.entry(key).or_default() += sign;
 		}
+		let cancelled = balance.iter().filter(|b| *b.1 == 0).map(|b| *b.0).collect();
 		self.keep(|t| {
 			let (key, sign) = sorted(t);
 			let left = balance.entry(key).or_default();
@@ -264,6 +267,7 @@ impl Work {
 			}
 			stays
 		});
+		cancelled
 	}
 
 	/// Divides triangles at open edges where the vertex of another open edge lies.
