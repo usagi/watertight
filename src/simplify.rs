@@ -8,9 +8,9 @@
 //! These bounds are added up for every triangle.
 
 use crate::intersect::{Bounds, Tree, collide};
-use crate::{Error, Mesh, Vec3, WatertightMesh};
+use crate::{Error, Mesh, Vec3, WatertightMesh, parallel};
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 /// Smallest cosine between a triangle and the direction from which it is seen.
 const FACING: f64 = 0.02;
@@ -23,6 +23,11 @@ const MAX_FAN: usize = 48;
 const STAGES: [f64; 3] = [0.01, 0.1, 0.4];
 /// Another round only starts if the last one removed more than this part.
 const PROGRESS: usize = 100;
+/// How many steps to examine in advance, as a part of the number of triangles. With
+/// more, too many of them would be in vain because something nearby changes.
+const AHEAD: usize = 32;
+/// Every thread examines this many steps at a time.
+const GRAIN: usize = 256;
 
 /// Settings for [`simplify`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,12 +61,16 @@ pub fn simplify(mesh: &WatertightMesh, options: &SimplifyOptions) -> Result<Wate
 	if !(options.tolerance >= 0.0 && options.tolerance.is_finite()) {
 		return Err(Error::InvalidOptions("the tolerance must be non-negative and finite"));
 	}
-	let mut work = Work::new(mesh);
+	simplify_with(mesh, options.tolerance, parallel::threads() > 1)
+}
+
+fn simplify_with(mesh: &WatertightMesh, tolerance: f64, looks_ahead: bool) -> Result<WatertightMesh, Error> {
+	let mut work = Work::new(mesh, looks_ahead);
 	for part in STAGES {
-		work.tolerance = options.tolerance * part;
+		work.tolerance = tolerance * part;
 		work.round();
 	}
-	work.tolerance = options.tolerance;
+	work.tolerance = tolerance;
 	loop {
 		let before = work.alive;
 		work.round();
@@ -74,7 +83,7 @@ pub fn simplify(mesh: &WatertightMesh, options: &SimplifyOptions) -> Result<Wate
 
 /// An edge along which its first vertex could move onto the second one. The shortest
 /// come first, and the numbers decide between equal ones.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Step {
 	length: f64,
 	from: u32,
@@ -95,6 +104,67 @@ impl PartialOrd for Step {
 	}
 }
 
+/// All steps that remain, sorted only as far as needed.
+///
+/// A single heap would be so large that hardly any access to it is in the cache.
+#[derive(Default)]
+struct Queue {
+	/// Steps of similar length, which are longer than those in `next`.
+	groups: BTreeMap<u32, Vec<Step>>,
+	next: BinaryHeap<Reverse<Step>>,
+	/// The group from which `next` was filled.
+	group: u32,
+}
+
+impl Queue {
+	fn push(&mut self, step: Step) {
+		// The upper bits of positive numbers are in the same order as the numbers.
+		let group = (step.length.to_bits() >> 42) as u32;
+		if group <= self.group {
+			self.next.push(Reverse(step));
+		} else {
+			self.groups.entry(group).or_default().push(step);
+		}
+	}
+
+	fn peek(&mut self) -> Option<&Step> {
+		if self.next.is_empty() {
+			let (group, steps) = self.groups.pop_first()?;
+			self.group = group;
+			self.next = steps.into_iter().map(Reverse).collect();
+		}
+		self.next.peek().map(|step| &step.0)
+	}
+
+	fn pop(&mut self) -> Option<Step> {
+		self.peek()?;
+		let Reverse(step) = self.next.pop()?;
+		// Trying the same again would change nothing.
+		while self.next.peek().is_some_and(|other| other.0 == step) {
+			self.next.pop();
+		}
+		Some(step)
+	}
+}
+
+/// Why a step is not possible.
+enum Refusal {
+	/// The triangles around it do not allow it.
+	Shape,
+	/// The new triangles would hit others.
+	Collision,
+}
+
+/// What a step that is possible would do.
+struct Change {
+	/// The vertices around the one that moves, starting with its target.
+	ring: Vec<u32>,
+	/// The bound for the error of the new triangles.
+	error: f64,
+	/// The space that the new triangles take.
+	bounds: Bounds,
+}
+
 struct Work {
 	tolerance: f64,
 	/// Removed triangles have three equal corners.
@@ -107,12 +177,20 @@ struct Work {
 	fans: Vec<Vec<u32>>,
 	alive: usize,
 	tree: Tree,
+	/// How many triangles there were when the tree was built.
+	planted: usize,
 	/// The places of the triangles in the tree.
 	places: Vec<usize>,
+	/// The number of the last step that changed a triangle at every vertex.
+	changed: Vec<u32>,
+	/// The number of steps so far.
+	steps: u32,
+	/// Whether to examine steps in advance, which only pays with several threads.
+	looks_ahead: bool,
 }
 
 impl Work {
-	fn new(mesh: &WatertightMesh) -> Self {
+	fn new(mesh: &WatertightMesh, looks_ahead: bool) -> Self {
 		let faces = mesh.triangle_faces().to_vec();
 		let mesh = mesh.mesh().clone();
 		let mut fans = vec![Vec::new(); mesh.positions.len()];
@@ -127,7 +205,11 @@ impl Work {
 			fans,
 			alive: mesh.triangles.len(),
 			tree: Tree::new(Vec::new()),
+			planted: 0,
 			places: vec![0; mesh.triangles.len()],
+			changed: vec![0; mesh.positions.len()],
+			steps: 0,
+			looks_ahead,
 			mesh,
 			faces,
 		}
@@ -143,23 +225,86 @@ impl Work {
 
 	/// Tries all edges once, and those that change in between again.
 	fn round(&mut self) {
+		self.plant();
+		let steps = self.mesh.triangles.iter().filter(|t| is_alive(**t));
+		// The opposite direction of every edge belongs to the neighbour.
+		let steps = steps.flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]);
+		let mut queue = Queue::default();
+		steps.for_each(|(a, b)| queue.push(self.step(a, b)));
+		// Several threads examine the next steps in advance. This only saves time: each
+		// step still waits for its turn, and is examined again if its result may have
+		// changed by then.
+		loop {
+			let count = self.alive / AHEAD;
+			if !self.looks_ahead || count <= GRAIN {
+				let Some(step) = queue.pop() else { break };
+				let change = self.examine(step.from, step.to);
+				self.take(step, change, &mut queue);
+				continue;
+			}
+			let next: Vec<Step> = std::iter::from_fn(|| queue.pop()).take(count).collect();
+			if next.is_empty() {
+				break;
+			}
+			let known = parallel::map(&next, GRAIN, |s| self.examine(s.from, s.to));
+			let start = self.steps;
+			let mut taken: Vec<Bounds> = Vec::new();
+			for (step, known) in next.into_iter().zip(known) {
+				// New steps may be shorter.
+				while queue.peek().is_some_and(|s| *s < step) {
+					let Some(s) = queue.pop() else { break };
+					let change = self.examine(s.from, s.to);
+					taken.extend(self.take(s, change, &mut queue));
+				}
+				let change = if self.is_current(step, &known, start, &taken) {
+					known
+				} else {
+					self.examine(step.from, step.to)
+				};
+				taken.extend(self.take(step, change, &mut queue));
+			}
+		}
+	}
+
+	/// Whether examining a step again would give the same result as at the start, after
+	/// other steps whose new triangles took some space.
+	fn is_current(&self, step: Step, known: &Result<Change, Refusal>, start: u32, taken: &[Bounds]) -> bool {
+		if self.steps == start {
+			return true;
+		}
+		// Everything but the search for collisions depends on the triangles at both ends only.
+		let is_unchanged = [step.from, step.to].iter().all(|&v| self.changed[v as usize] <= start);
+		is_unchanged
+			&& match known {
+				Ok(change) => !taken.iter().any(|b| b.overlaps(&change.bounds)),
+				Err(Refusal::Shape) => true,
+				// What is in the way may be gone.
+				Err(Refusal::Collision) => false,
+			}
+	}
+
+	/// Makes a change, if there is any, and returns the space it takes.
+	fn take(&mut self, Step { from, to, .. }: Step, change: Result<Change, Refusal>, queue: &mut Queue) -> Option<Bounds> {
+		let change = change.ok()?;
+		self.apply(from, &change.ring, change.error);
+		if self.alive < self.planted / 2 {
+			self.plant();
+		}
+		for &w in &change.ring[1..] {
+			queue.push(self.step(to, w));
+			queue.push(self.step(w, to));
+		}
+		Some(change.bounds)
+	}
+
+	/// Builds the tree, without the triangles that are gone by now.
+	fn plant(&mut self) {
 		let alive = (0..self.mesh.triangles.len() as u32).filter(|&i| is_alive(self.mesh.triangles[i as usize]));
 		self.tree = Tree::new(alive.map(|i| (i, self.bounds(self.mesh.triangles[i as usize]))).collect());
 		for (place, i) in self.tree.items(0, self.alive).enumerate() {
 			self.places[i as usize] = place;
 		}
-		let steps = self.mesh.triangles.iter().filter(|t| is_alive(**t));
-		// The opposite direction of every edge belongs to the neighbour.
-		let steps = steps.flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]);
-		let mut queue: BinaryHeap<Reverse<Step>> = steps.map(|(a, b)| Reverse(self.step(a, b))).collect();
-		while let Some(Reverse(Step { from, to, .. })) = queue.pop() {
-			if let Some((ring, error)) = self.examine(from, to) {
-				self.apply(from, &ring, error);
-				for &w in &ring[1..] {
-					queue.extend([Reverse(self.step(to, w)), Reverse(self.step(w, to))]);
-				}
-			}
-		}
+		self.planted = self.alive;
 	}
 
 	fn step(&self, from: u32, to: u32) -> Step {
@@ -186,11 +331,35 @@ impl Work {
 		(after(ring[ring.len() - 1]) == Some(first)).then_some(ring)
 	}
 
-	/// Whether a vertex can move onto a neighbour. If so, returns the vertices around it
-	/// and the bound for the error of the new triangles.
-	fn examine(&self, from: u32, to: u32) -> Option<(Vec<u32>, f64)> {
+	/// Whether a vertex can move onto a neighbour.
+	fn examine(&self, from: u32, to: u32) -> Result<Change, Refusal> {
+		let (ring, error) = self.reshape(from, to).ok_or(Refusal::Shape)?;
+		let n = ring.len();
+		let new: Vec<[u32; 3]> = (1..n - 1).map(|i| [to, ring[i], ring[i + 1]]).collect();
+		// One search for all of them, as they are close together.
+		let bounds: Vec<Bounds> = new.iter().map(|&t| self.bounds(t)).collect();
+		let all = bounds.iter().fold(Bounds::EMPTY, |all, b| all.union(b));
+		let mut is_free = (1..new.len()).all(|k| new[..k].iter().all(|&s| !collide(&self.mesh, s, new[k])));
+		self.tree.query_boxes(&all, |i, place| {
+			if is_free && bounds.iter().any(|b| b.overlaps(place)) {
+				let other = self.mesh.triangles[i as usize];
+				let hits = |(&t, b): (&[u32; 3], &Bounds)| b.overlaps(place) && collide(&self.mesh, other, t);
+				is_free = other.contains(&from) || !new.iter().zip(&bounds).any(hits);
+			}
+		});
+		if is_free {
+			Ok(Change { ring, error, bounds: all })
+		} else {
+			Err(Refusal::Collision)
+		}
+	}
+
+	/// The vertices around one that moves onto a neighbour, and the bound for the error
+	/// of the new triangles, if they fit. Only depends on the triangles at both ends.
+	fn reshape(&self, from: u32, to: u32) -> Option<(Vec<u32>, f64)> {
 		let fan = &self.fans[from as usize];
-		if fan.len() < 3 || fan.len() > MAX_FAN || !self.keeps_faces(from, to) {
+		let reaches = |&i: &u32| self.mesh.triangles[i as usize].contains(&to);
+		if fan.len() < 3 || fan.len() > MAX_FAN || !fan.iter().any(reaches) || !self.keeps_faces(from, to) {
 			return None;
 		}
 		// The cheapest conditions come first, as most edges fail one of them.
@@ -199,31 +368,13 @@ impl Work {
 		let n = ring.len();
 		// Beyond the two vertices next to the edge, both ends must not have common
 		// neighbours. Otherwise the surface would be pinched together there.
-		let is_neighbour = |w: u32| self.fans[w as usize].iter().any(|&i| self.mesh.triangles[i as usize].contains(&to));
-		if ring[2..n - 1].iter().any(|&w| is_neighbour(w)) || (n == 3 && self.closes_up(&ring)) {
+		let is_near_target = |&i: &u32| self.mesh.triangles[i as usize].iter().any(|w| ring[2..n - 1].contains(w));
+		if self.fans[to as usize].iter().any(is_near_target) || (n == 3 && self.closes_up(&ring)) {
 			return None;
 		}
 		let used = fan.iter().map(|&i| self.errors[i as usize]).fold(0.0, f64::max);
 		let error = used + self.distance(from, &ring, up, self.tolerance - used)?;
-		if error > self.tolerance {
-			return None;
-		}
-		let new: Vec<[u32; 3]> = (1..n - 1).map(|i| [to, ring[i], ring[i + 1]]).collect();
-		// One search for all of them, as they are close together.
-		let bounds: Vec<Bounds> = new.iter().map(|&t| self.bounds(t)).collect();
-		let all = bounds.iter().fold(Bounds::EMPTY, |all, b| all.union(b));
-		let mut is_free = (1..new.len()).all(|k| new[..k].iter().all(|&s| !collide(&self.mesh, s, new[k])));
-		self.tree.query(&all, |i| {
-			let other = self.mesh.triangles[i as usize];
-			if is_free && !other.contains(&from) {
-				let place = self.bounds(other);
-				is_free = new
-					.iter()
-					.zip(&bounds)
-					.all(|(&t, b)| !b.overlaps(&place) || !collide(&self.mesh, other, t));
-			}
-		});
-		is_free.then_some((ring, error))
+		(error <= self.tolerance).then_some((ring, error))
 	}
 
 	/// Whether the three vertices around another one have a triangle on the other side.
@@ -346,6 +497,10 @@ impl Work {
 
 	fn apply(&mut self, from: u32, ring: &[u32], error: f64) {
 		let to = ring[0];
+		self.steps += 1;
+		for &v in ring.iter().chain([&from]) {
+			self.changed[v as usize] = self.steps;
+		}
 		for i in std::mem::take(&mut self.fans[from as usize]) {
 			let t = &mut self.mesh.triangles[i as usize];
 			if t.contains(&to) {
@@ -391,4 +546,36 @@ fn is_alive(t: [u32; 3]) -> bool {
 
 fn minus(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 	std::array::from_fn(|i| a[i] - b[i])
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn looking_ahead_changes_nothing() {
+		// A closed, bumpy ring, large enough for several rounds of it.
+		const N: u32 = 160;
+		let mut mesh = Mesh::default();
+		for i in 0..N * N {
+			let (u, v) = (i / N, i % N);
+			let turn = |k: u32| {
+				let angle = f64::from(k) / f64::from(N) * std::f64::consts::TAU;
+				(crate::math::cos(angle), crate::math::sin(angle))
+			};
+			let ((cu, su), (cv, sv)) = (turn(u), turn(v));
+			let bump = f64::from((u * 7 + v * 13) % 11) * 1e-3 + if (u / 8 + v / 8) % 2 == 0 { 0.02 } else { 0.0 };
+			let r = 3.0 + (1.0 + bump) * cv;
+			mesh.positions.push(Vec3::new(r * cu, r * su, (1.0 + bump) * sv));
+			let at = |du: u32, dv: u32| (u + du) % N * N + (v + dv) % N;
+			mesh.triangles
+				.extend([[at(0, 0), at(1, 0), at(1, 1)], [at(0, 0), at(1, 1), at(0, 1)]]);
+		}
+		let mesh = WatertightMesh::new(mesh, Vec::new()).unwrap();
+		for tolerance in [1.5e-2, 5e-2] {
+			let [first, second] = [false, true].map(|ahead| simplify_with(&mesh, tolerance, ahead).unwrap());
+			assert!(first.report().triangles * 5 < mesh.report().triangles * 4);
+			assert_eq!(first.mesh(), second.mesh());
+		}
+	}
 }

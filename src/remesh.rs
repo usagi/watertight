@@ -16,11 +16,12 @@
 //! tetrahedron is then still a simple loop around a convex body. Connecting such a loop
 //! to a single point inside, or on one of the sides, never makes triangles cross.
 
+use crate::lookup::{Known, Lookup};
 use crate::math::{Vec3, segment_distance};
 use crate::repair::oriented;
 use crate::winding::Field;
 use crate::{Error, Mesh, Unrepaired, WatertightMesh};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 const MAX_CELLS: usize = 1 << 23;
 /// New vertices keep this distance from the corners, as a part of the edge length.
@@ -101,7 +102,7 @@ pub fn remesh(mesh: &Mesh, options: &RemeshOptions) -> Result<WatertightMesh, Er
 	let mesh = &oriented(mesh);
 	let mut lattice = Lattice::new(mesh, options.cell)?;
 	let mut triangles = Vec::new();
-	let mut bends: BTreeMap<[u32; 3], Bends> = BTreeMap::new();
+	let mut bends: Lookup<[u32; 3], Bends> = Lookup::default();
 	let cells = lattice.active_cells(mesh)?;
 	for part in lattice.divide_all(&cells) {
 		lattice.surface(part, &mut bends, &mut triangles);
@@ -161,12 +162,12 @@ struct Lattice {
 	cell: f64,
 	field: Field,
 	corners: Vec<Corner>,
-	numbers: BTreeMap<Node, u32>,
-	passages: BTreeMap<Edge, Passage>,
+	numbers: Lookup<Node, u32>,
+	passages: Lookup<Edge, Passage>,
 	/// The vertices of the result.
 	vertices: Vec<Vec3>,
-	/// The input at the vertices that lie on it.
-	planes: BTreeMap<u32, Plane>,
+	/// The input at every vertex, if it lies on it.
+	planes: Vec<Option<Plane>>,
 }
 
 impl Lattice {
@@ -184,12 +185,12 @@ impl Lattice {
 		Ok(Self {
 			origin,
 			cell,
-			field: Field::new(mesh, mesh.triangles.iter().copied()),
+			field: Field::for_many_points(mesh),
 			corners: Vec::new(),
-			numbers: BTreeMap::new(),
-			passages: BTreeMap::new(),
+			numbers: Lookup::default(),
+			passages: Lookup::default(),
 			vertices: Vec::new(),
-			planes: BTreeMap::new(),
+			planes: Vec::new(),
 		})
 	}
 
@@ -217,6 +218,7 @@ impl Lattice {
 
 	fn add_vertex(&mut self, position: Vec3) -> u32 {
 		self.vertices.push(position.canonical());
+		self.planes.push(None);
 		self.vertices.len() as u32 - 1
 	}
 
@@ -230,21 +232,24 @@ impl Lattice {
 	/// the winding number has no extrema in empty space. So starting at the triangles
 	/// and following the surface from cube to cube finds it completely, even across
 	/// holes. All cubes around such an edge are included, so the result is closed.
-	fn active_cells(&mut self, mesh: &Mesh) -> Result<BTreeSet<Node>, Error> {
-		let mut seen: BTreeSet<Node> = BTreeSet::new();
+	fn active_cells(&mut self, mesh: &Mesh) -> Result<Vec<Node>, Error> {
+		let mut seen: Known<Node> = Known::default();
 		for t in &mesh.triangles {
 			self.cover(t.map(|v| mesh.positions[v as usize]), &mut seen)?;
 		}
 		let mut queue: Vec<Node> = seen.iter().copied().collect();
-		let mut active = BTreeSet::new();
+		// The table has no order of its own.
+		queue.sort_unstable();
+		let mut active = Vec::new();
 		while let Some(cell) = queue.pop() {
+			let mut is_active = false;
 			// The edges of the tetrahedra lead from a corner to one with more bits.
 			for (i, j) in (0..8).flat_map(|i| (i + 1..8).filter(move |j| i & j == i).map(move |j| (i, j))) {
 				let (a, b) = (self.corner(corner(cell, i)), self.corner(corner(cell, j)));
 				if matches!(self.passage(a, b), Passage::None) {
 					continue;
 				}
-				active.insert(cell);
+				is_active = true;
 				// Along the axes in which the edge does not extend, it is on a side.
 				for shift in (0..8).filter(|shift| shift & (i ^ j) == 0) {
 					let next = std::array::from_fn(|k| match (shift >> k & 1, i >> k & 1) {
@@ -257,15 +262,19 @@ impl Lattice {
 					}
 				}
 			}
+			if is_active {
+				active.push(cell);
+			}
 			if seen.len() > MAX_CELLS {
 				return Err(Error::TooManyCells);
 			}
 		}
+		active.sort_unstable();
 		Ok(active)
 	}
 
 	/// Adds the cubes around a triangle, by dividing it until the pieces are small.
-	fn cover(&self, triangle: [Vec3; 3], cells: &mut BTreeSet<Node>) -> Result<(), Error> {
+	fn cover(&self, triangle: [Vec3; 3], cells: &mut Known<Node>) -> Result<(), Error> {
 		let index = |p: Vec3| {
 			let d = (p - self.origin) * (1.0 / self.cell);
 			[d.x, d.y, d.z].map(|x| x.floor() as i32)
@@ -371,9 +380,7 @@ impl Lattice {
 			return Passage::None;
 		};
 		let vertex = self.add_vertex(at(t.clamp(MARGIN, 1.0 - MARGIN)));
-		if let Some(normal) = self.field.normal(triangle) {
-			self.planes.insert(vertex, (at(t), normal));
-		}
+		self.planes[vertex as usize] = self.field.normal(triangle).map(|normal| (at(t), normal));
 		Passage::Vertex(vertex)
 	}
 
@@ -381,7 +388,7 @@ impl Lattice {
 	///
 	/// Edges whose division makes one of them too thin are not divided after all. As
 	/// that holds for all tetrahedra around such an edge, they still fit together.
-	fn divide_all(&mut self, cells: &BTreeSet<Node>) -> Vec<[u32; 4]> {
+	fn divide_all(&mut self, cells: &[Node]) -> Vec<[u32; 4]> {
 		loop {
 			let mut parts = Vec::new();
 			let mut refused = BTreeSet::new();
@@ -441,7 +448,7 @@ impl Lattice {
 	}
 
 	/// Adds the surface within a tetrahedron.
-	fn surface(&mut self, tetrahedron: [u32; 4], bends: &mut BTreeMap<[u32; 3], Bends>, triangles: &mut Vec<[u32; 3]>) {
+	fn surface(&mut self, tetrahedron: [u32; 4], bends: &mut Lookup<[u32; 3], Bends>, triangles: &mut Vec<[u32; 3]>) {
 		let edges = separate(tetrahedron, tetrahedron.map(|c| self.corners[c as usize].inside));
 		let mut crossed = Vec::with_capacity(4);
 		for &(a, b) in &edges {
@@ -454,7 +461,7 @@ impl Lattice {
 		for (i, &v) in crossed.iter().enumerate() {
 			let next = (i + 1) % crossed.len();
 			let w = crossed[next];
-			planes.extend(self.planes.get(&v));
+			planes.extend(self.planes[v as usize]);
 			let side = side(edges[i], edges[next]);
 			let found = match bends.get(&side) {
 				Some(known) => known.clone(),
@@ -489,7 +496,7 @@ impl Lattice {
 	}
 
 	fn find_bends(&mut self, side: [u32; 3], v: u32, w: u32) -> Bends {
-		let (Some(&p), Some(&q)) = (self.planes.get(&v), self.planes.get(&w)) else {
+		let (Some(p), Some(q)) = (self.planes[v as usize], self.planes[w as usize]) else {
 			return Bends::default();
 		};
 		if let Some(bend) = self.bend(side, p, q) {
@@ -663,6 +670,7 @@ fn span(paths: &[Vec<u32>], tip: Option<u32>) -> Vec<[u32; 3]> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::collections::BTreeMap;
 
 	#[test]
 	fn every_sign_pattern_gives_a_closed_surface() {

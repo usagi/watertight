@@ -1,6 +1,6 @@
 //! Exact detection of triangles that meet anywhere but in shared vertices or edges.
 
-use crate::{Mesh, Vec3};
+use crate::{Mesh, Vec3, parallel};
 use robust::{Coord, Coord3D, orient2d, orient3d};
 use std::cmp::Ordering;
 
@@ -127,7 +127,7 @@ fn flat_segments_meet(p: Coord<f64>, q: Coord<f64>, a: Coord<f64>, b: Coord<f64>
 }
 
 /// An axis-aligned box.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Bounds {
 	pub low: [f64; 3],
 	pub high: [f64; 3],
@@ -177,6 +177,14 @@ impl Bounds {
 }
 
 const LEAF: usize = 4;
+/// Meshes with fewer triangles are not worth several threads.
+const SMALL: usize = 10_000;
+/// Into how many parts the search for pairs is divided.
+const TASKS: usize = 512;
+
+/// The number of a node, and which items it covers.
+type Range = (usize, usize, usize);
+type Pair = (Range, Range);
 
 /// A balanced tree over `items`: the children of node `i` are `2 i + 1` and `2 i + 2`,
 /// and every node covers one half of the items of its parent.
@@ -212,8 +220,18 @@ impl Tree {
 
 	/// Calls `visit` for every item whose box overlaps another one.
 	pub fn query(&self, bounds: &Bounds, mut visit: impl FnMut(u32)) {
-		let mut stack = vec![(0, 0, self.items.len())];
-		while let Some((node, start, end)) = stack.pop() {
+		self.query_boxes(bounds, |i, _| visit(i));
+	}
+
+	/// The same, but also passes the box of the item.
+	pub fn query_boxes(&self, bounds: &Bounds, mut visit: impl FnMut(u32, &Bounds)) {
+		// Every level leaves one node behind, and there are fewer levels than bits.
+		let mut stack = [(0, 0, 0); usize::BITS as usize];
+		stack[0].2 = self.items.len();
+		let mut waiting = 1;
+		while waiting > 0 {
+			waiting -= 1;
+			let (node, start, end) = stack[waiting];
 			if !self.nodes[node].overlaps(bounds) {
 				continue;
 			}
@@ -221,11 +239,12 @@ impl Tree {
 				self.items[start..end]
 					.iter()
 					.filter(|(_, b)| b.overlaps(bounds))
-					.for_each(|(i, _)| visit(*i));
+					.for_each(|(i, b)| visit(*i, b));
 			} else {
 				let middle = start + (end - start) / 2;
-				stack.push((2 * node + 2, middle, end));
-				stack.push((2 * node + 1, start, middle));
+				stack[waiting] = (2 * node + 2, middle, end);
+				stack[waiting + 1] = (2 * node + 1, start, middle);
+				waiting += 2;
 			}
 		}
 	}
@@ -245,7 +264,11 @@ impl Tree {
 		self.nodes[node] = self.items[start..end].iter().fold(Bounds::EMPTY, |b, (_, i)| b.union(i));
 		while node > 0 {
 			node = (node - 1) / 2;
-			self.nodes[node] = self.nodes[2 * node + 1].union(&self.nodes[2 * node + 2]);
+			let bounds = self.nodes[2 * node + 1].union(&self.nodes[2 * node + 2]);
+			if bounds == self.nodes[node] {
+				break;
+			}
+			self.nodes[node] = bounds;
 		}
 	}
 
@@ -269,24 +292,36 @@ impl Tree {
 		self.build(2 * node + 2, start + half, end);
 	}
 
-	/// Calls `visit` for every pair of items with overlapping boxes, until it returns `false`.
-	fn pairs(&self, mut visit: impl FnMut(u32, u32) -> bool) {
-		let mut stack = vec![((0, 0, self.items.len()), (0, 0, self.items.len()))];
-		let halves = |(node, start, end): (usize, usize, usize)| {
+	/// Pairs of nodes, at least a certain number of them if possible, that together
+	/// have all pairs of items with overlapping boxes.
+	fn tasks(&self, count: usize) -> Vec<Pair> {
+		let all = (0, 0, self.items.len());
+		let mut tasks = vec![(all, all)];
+		// All tasks are on the same level.
+		while tasks.len() < count && tasks.first().is_some_and(|t| !self.is_leaf(t.0.0)) {
+			tasks = tasks.into_iter().flat_map(|t| self.divided(t)).collect();
+		}
+		tasks
+	}
+
+	/// The pairs of children that overlap. Both nodes are on the same level.
+	fn divided(&self, (a, b): Pair) -> impl DoubleEndedIterator<Item = Pair> {
+		let halves = |(node, start, end): Range| {
 			let middle = start + (end - start) / 2;
 			[(2 * node + 1, start, middle), (2 * node + 2, middle, end)]
 		};
+		let ([a0, a1], [b0, b1]) = (halves(a), halves(b));
+		let pairs = [(a1, b0), (a1, b1), (a0, b1), (a0, b0)];
+		let overlap = |(a, b): &Pair| a.0 == b.0 || self.nodes[a.0].overlaps(&self.nodes[b.0]);
+		pairs.into_iter().skip(usize::from(a.0 == b.0)).filter(overlap)
+	}
+
+	/// Calls `visit` for every pair of items with overlapping boxes, until it returns `false`.
+	fn pairs(&self, task: Pair, mut visit: impl FnMut(u32, u32) -> bool) {
+		let mut stack = vec![task];
 		while let Some((a, b)) = stack.pop() {
-			if a.0 != b.0 && !self.nodes[a.0].overlaps(&self.nodes[b.0]) {
-				continue;
-			}
 			if !self.is_leaf(a.0) {
-				// Both are on the same level.
-				let ([a0, a1], [b0, b1]) = (halves(a), halves(b));
-				stack.extend([(a0, b0), (a0, b1), (a1, b1)]);
-				if a.0 != b.0 {
-					stack.push((a1, b0));
-				}
+				stack.extend(self.divided((a, b)).rev());
 				continue;
 			}
 			for (i, (s, first)) in self.items[a.1..a.2].iter().enumerate() {
@@ -309,14 +344,21 @@ pub(crate) fn self_intersections(mesh: &Mesh, limit: usize) -> Vec<[u32; 2]> {
 	let items = items
 		.map(|(i, t)| (i as u32, Bounds::of(&t.map(|v| mesh.positions[v as usize]))))
 		.collect();
-	let mut found = Vec::new();
+	let mut found: Vec<[u32; 2]> = Vec::new();
 	if limit > 0 {
-		Tree::new(items).pairs(|s, t| {
-			if collide(mesh, mesh.triangles[s as usize], mesh.triangles[t as usize]) {
-				found.push([s.min(t), s.max(t)]);
-			}
-			found.len() < limit
-		});
+		let tree = Tree::new(items);
+		let search = |&task: &Pair| {
+			let mut found = Vec::new();
+			tree.pairs(task, |s, t| {
+				if collide(mesh, mesh.triangles[s as usize], mesh.triangles[t as usize]) {
+					found.push([s.min(t), s.max(t)]);
+				}
+				found.len() < limit
+			});
+			found
+		};
+		let tasks = tree.tasks(if mesh.triangles.len() < SMALL { 1 } else { TASKS });
+		found = parallel::map(&tasks, 1, search).into_iter().flatten().take(limit).collect();
 	}
 	found.sort_unstable();
 	found
@@ -482,13 +524,25 @@ mod tests {
 			for (i, a) in &boxes {
 				expected.extend(boxes.iter().filter(|(j, b)| i < j && a.overlaps(b)).map(|(j, _)| (*i, *j)));
 			}
-			let mut found = Vec::new();
-			Tree::new(boxes).pairs(|a, b| {
-				found.push((a.min(b), a.max(b)));
-				true
-			});
-			assert_eq!(found.len(), expected.len());
-			assert_eq!(found.into_iter().collect::<BTreeSet<_>>(), expected);
+			let tree = Tree::new(boxes);
+			let mut first = Vec::new();
+			for tasks in [1, 5, 100] {
+				let mut found = Vec::new();
+				for task in tree.tasks(tasks) {
+					tree.pairs(task, |a, b| {
+						found.push((a.min(b), a.max(b)));
+						true
+					});
+				}
+				assert_eq!(found.len(), expected.len());
+				assert_eq!(found.iter().copied().collect::<BTreeSet<_>>(), expected);
+				// Dividing the search does not even change the order.
+				if tasks == 1 {
+					first = found;
+				} else {
+					assert_eq!(found, first);
+				}
+			}
 		}
 	}
 }

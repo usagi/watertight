@@ -58,7 +58,7 @@ No point of either surface is farther from the other one than the tolerance. The
 
 - **Closed topology:** every mesh edge is used by exactly two triangles, in opposite directions. Otherwise you get an error, never a partial or silently repaired mesh.
 - **No self-intersection:** no two triangles touch outside their shared vertices and edges. The test uses exact arithmetic. It is on by default and can be turned off with `Options::check_self_intersection`.
-- **Reproducible bits:** the same crate version, input and options give the same output on every supported platform. CI compares fingerprints. 32-bit x86 without SSE2 is not supported.
+- **Reproducible bits:** the same crate version, input and options give the same output on every supported platform. CI compares fingerprints. Large meshes are processed on several threads where available, which does not change the output either. 32-bit x86 without SSE2 is not supported.
 
 ## What is not
 
