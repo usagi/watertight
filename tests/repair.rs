@@ -5,8 +5,8 @@ mod common;
 use common::*;
 use std::f64::consts::PI;
 use watertight::{
-	Changes, Error, Mesh, Options, RemeshOptions, RepairOptions, SimplifyOptions, Unrepaired, Vec3, WatertightMesh, locate, remesh, repair,
-	simplify, simplify_open, tessellate,
+	Bones, Changes, Error, Mesh, Options, RemeshOptions, RepairOptions, SimplifyOptions, Unrepaired, Vec3, WatertightMesh, locate, remesh,
+	repair, simplify, simplify_open, simplify_skinned, tessellate,
 };
 
 struct Random(u64);
@@ -1027,6 +1027,84 @@ fn seams_stay_closed_and_pictures_in_place() {
 	}
 }
 
+/// A sleeve along x that is bent in the middle by two bones, straight and bent by a
+/// right angle.
+fn sleeve() -> (Mesh, Vec<Vec<(u32, f64)>>) {
+	let mut mesh = sheet(48, |_, _| 0.0);
+	let mut weights = Vec::new();
+	for p in &mut mesh.positions {
+		let x = p.x * 2.0 - 1.0;
+		// The seam below stays open.
+		let turn = p.y * 1.99 * PI;
+		*p = Vec3::new(x, libm::sin(turn) * 0.1, libm::cos(turn) * -0.1);
+		let second = (x / 0.24 + 0.5).clamp(0.0, 1.0);
+		weights.push([(3, 1.0 - second), (8, second)].into_iter().filter(|b| b.1 > 0.0).collect());
+	}
+	(mesh, weights)
+}
+
+fn bent(mesh: &Mesh, weights: &[Vec<(u32, f64)>]) -> Mesh {
+	let place = |(p, bones): (&Vec3, &Vec<(u32, f64)>)| {
+		let moved = |bone: u32| if bone == 8 { Vec3::new(-p.z, p.y, p.x) } else { *p };
+		bones.iter().fold(Vec3::default(), |sum, &(bone, w)| sum + moved(bone) * w)
+	};
+	Mesh {
+		positions: mesh.positions.iter().zip(weights).map(place).collect(),
+		triangles: mesh.triangles.clone(),
+	}
+}
+
+#[test]
+fn joints_keep_what_they_need_to_bend() {
+	let (mesh, weights) = sleeve();
+	let options = SimplifyOptions::new(0.01);
+	let off = |triangles: Vec<[u32; 3]>| {
+		let simpler = Mesh {
+			positions: mesh.positions.clone(),
+			triangles,
+		};
+		let (a, b) = (bent(&mesh, &weights), bent(&simpler, &weights));
+		distance(&a, &b, 1e-3).max(distance(&b, &a, 1e-3))
+	};
+	let without = simplify_open(&mesh, &[], &[[]; 0], &options).unwrap().triangles;
+	let least = without.len();
+	let far = off(without);
+	assert!(far > 0.04, "{far}");
+	for tolerance in [0.2, 0.05] {
+		let bones = Bones {
+			weights: &weights,
+			tolerance,
+		};
+		let triangles = simplify_skinned(&mesh, &[], &[[]; 0], &bones, &options).unwrap().triangles;
+		assert!(
+			triangles.len() > least && triangles.len() * 10 < mesh.triangles.len(),
+			"{}",
+			triangles.len()
+		);
+		// Where the weights change, the second bone moves points by less than 0.31, and
+		// both weights are off by the same amount. The products count for each bone.
+		let far = off(triangles);
+		assert!(far <= (0.01 + tolerance * 0.31 / 2.0) * 2.0_f64.sqrt(), "{tolerance}: {far}");
+	}
+	// Weights that do not matter do not change anything.
+	let bones = Bones {
+		weights: &vec![vec![(1, 1.0)]; mesh.positions.len()],
+		tolerance: 0.2,
+	};
+	assert_eq!(
+		simplify_skinned(&mesh, &[], &[[]; 0], &bones, &options),
+		simplify_open(&mesh, &[], &[[]; 0], &options)
+	);
+	let refused = |weights: &[Vec<(u32, f64)>], tolerance| {
+		let result = simplify_skinned(&mesh, &[], &[[]; 0], &Bones { weights, tolerance }, &options);
+		assert!(matches!(result, Err(Error::InvalidOptions(_))));
+	};
+	refused(&weights[1..], 0.2);
+	refused(&weights, 0.0);
+	refused(&weights, f64::NAN);
+	refused(&vec![vec![(1, -1.0)]; mesh.positions.len()], 0.2);
+}
+
 #[test]
 fn layers_do_not_start_to_cross() {
 	// Two layers of cloth, closer to each other than the tolerance.
@@ -1140,6 +1218,18 @@ fn fingerprints_match_on_every_platform() {
 		positions: cloth.positions,
 	};
 	actual.push(format!("cloth open {:016x}", simpler.fingerprint()));
+	let (mesh, weights) = sleeve();
+	let bones = Bones {
+		weights: &weights,
+		tolerance: 0.2,
+	};
+	let simpler = Mesh {
+		triangles: simplify_skinned(&mesh, &[], &[[]; 0], &bones, &SimplifyOptions::new(0.01))
+			.unwrap()
+			.triangles,
+		positions: mesh.positions,
+	};
+	actual.push(format!("sleeve skinned {:016x}", simpler.fingerprint()));
 	let expected = include_str!("repair-fingerprints.txt");
 	assert_eq!(actual.join("\n"), expected.trim_end(), "\nactual:\n{}\n", actual.join("\n"));
 }

@@ -14,7 +14,7 @@ use crate::{Error, Mesh, Vec3, WatertightMesh, parallel};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
 
-pub use open::{Reduced, simplify_open};
+pub use open::{Bones, Reduced, simplify_open, simplify_skinned};
 
 /// Smallest cosine between a triangle and the direction from which it is seen.
 const FACING: f64 = 0.02;

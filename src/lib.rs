@@ -6,7 +6,7 @@
 //!
 //! [`tessellate`] starts from a B-rep. [`repair`] and [`remesh`] start from triangles.
 //! [`simplify`] reduces the number of triangles of any result, and [`simplify_open`] that
-//! of open surfaces such as clothes. [`locate`] carries texture
+//! of open surfaces such as clothes. [`simplify_skinned`] is for those that bones move. [`locate`] carries texture
 //! coordinates, weights of bones and the like over to it.
 //!
 //! The same crate version, input and options give bit-identical output on every
@@ -53,6 +53,6 @@ pub use mesh::{Mesh, MeshReport, WatertightMesh};
 pub use nurbs::NurbsSurface;
 pub use remesh::{RemeshOptions, remesh};
 pub use repair::{Changes, RepairOptions, Repaired, repair};
-pub use simplify::{Reduced, SimplifyOptions, simplify, simplify_open};
+pub use simplify::{Bones, Reduced, SimplifyOptions, simplify, simplify_open, simplify_skinned};
 pub use surface::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
 pub use tessellate::{Options, tessellate};

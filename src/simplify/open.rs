@@ -24,6 +24,16 @@ pub struct Reduced {
 	pub faces: Vec<u32>,
 }
 
+/// The bones that move the vertices of a mesh. See [`simplify_skinned`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bones<'a> {
+	/// For each vertex, the numbers of its bones and their weights, which add up to one.
+	pub weights: &'a [Vec<(u32, f64)>],
+	/// How much the weights may be off. All bones count together, as the root of the sum
+	/// of squares. 0.2 is a good start: at that value, a sleeve still bends smoothly.
+	pub tolerance: f64,
+}
+
 /// Removes triangles that the shape does not need, from surfaces with borders, seams
 /// and texture coordinates, such as clothes and avatars.
 ///
@@ -39,8 +49,9 @@ pub struct Reduced {
 ///   be tolerated. With a texture of 2048 pixels, multiplying by 512 allows 4 pixels.
 /// * Triangles do not start to cross others, but those that do so already are no obstacle.
 ///
-/// Only the given positions count. Whether layers cross in another pose, or whether the
-/// weights of bones would be needed in between, is not checked.
+/// Only the given positions count. Whether layers cross in another pose is not checked.
+/// If bones move the mesh, use [`simplify_skinned`]. Otherwise joints like elbows can lose
+/// the vertices they need for bending.
 ///
 /// Where more than two triangles share an edge, or neighbours disagree about the
 /// outside, nothing changes. For closed meshes, [`simplify`](crate::simplify)
@@ -50,7 +61,46 @@ pub struct Reduced {
 /// Fails if the mesh or the tolerance is unusable, or if there is a wrong number of
 /// faces or values.
 pub fn simplify_open<const N: usize>(mesh: &Mesh, faces: &[u32], values: &[[f64; N]], options: &SimplifyOptions) -> Result<Reduced, Error> {
-	options.validate()?;
+	reduce(mesh, faces, values, None, options.tolerance)
+}
+
+/// The same as [`simplify_open`], for meshes that are moved by bones.
+///
+/// A bone moves a point by its weight times a function of the position. So this limits
+/// how much the weights are off, as given by [`Bones::tolerance`], and also how much their
+/// products with the positions are off, by the tolerance for distances. Together, that
+/// limits the distance of the surfaces in all poses, not only in the given one.
+///
+/// # Errors
+/// As [`simplify_open`], and if there is a wrong number of weights, if one of them is
+/// negative or not finite, or if their tolerance is not positive.
+pub fn simplify_skinned<const N: usize>(
+	mesh: &Mesh,
+	faces: &[u32],
+	values: &[[f64; N]],
+	bones: &Bones,
+	options: &SimplifyOptions,
+) -> Result<Reduced, Error> {
+	if bones.weights.len() != mesh.positions.len() {
+		return Err(Error::InvalidOptions("there must be weights for each vertex"));
+	}
+	if bones.weights.iter().flatten().any(|b| !(b.1 >= 0.0 && b.1.is_finite())) {
+		return Err(Error::InvalidOptions("the weights must be non-negative and finite"));
+	}
+	if !(bones.tolerance > 0.0 && bones.tolerance.is_finite()) {
+		return Err(Error::InvalidOptions("the tolerance of the weights must be positive and finite"));
+	}
+	reduce(mesh, faces, values, Some(bones), options.tolerance)
+}
+
+fn reduce<const N: usize>(
+	mesh: &Mesh,
+	faces: &[u32],
+	values: &[[f64; N]],
+	bones: Option<&Bones>,
+	tolerance: f64,
+) -> Result<Reduced, Error> {
+	SimplifyOptions::new(tolerance).validate()?;
 	mesh.validate()?;
 	if !faces.is_empty() && faces.len() != mesh.triangles.len() {
 		return Err(Error::InvalidOptions("there must be one face for each triangle"));
@@ -66,7 +116,13 @@ pub fn simplify_open<const N: usize>(mesh: &Mesh, faces: &[u32], values: &[[f64;
 		corners: labels,
 		values: values.as_flattened().to_vec(),
 		width: if values.is_empty() { 0 } else { N },
-		scale: options.tolerance,
+		weights: bones.map_or_else(Vec::new, |b| {
+			let scaled = |v: &Vec<(u32, f64)>| v.iter().map(|&(bone, w)| (bone, w / b.tolerance)).collect();
+			b.weights.iter().map(scaled).collect()
+		}),
+		positions: if bones.is_some() { mesh.positions.clone() } else { Vec::new() },
+		weight_tolerance: bones.map_or(1.0, |b| b.tolerance),
+		scale: tolerance,
 	};
 	let faces = if faces.is_empty() {
 		Vec::new()
@@ -75,7 +131,7 @@ pub fn simplify_open<const N: usize>(mesh: &Mesh, faces: &[u32], values: &[[f64;
 	};
 	let mut work = Work::new(welded, faces, parallel::threads() > 1);
 	work.labels = Some(labels);
-	work.reduce(options.tolerance);
+	work.reduce(tolerance);
 	let alive: Vec<usize> = (0..work.mesh.triangles.len())
 		.filter(|&i| super::is_alive(work.mesh.triangles[i]))
 		.collect();
@@ -127,6 +183,12 @@ pub(super) struct Labels {
 	values: Vec<f64>,
 	/// How many values each vertex has.
 	width: usize,
+	/// The bones of all original vertices, scaled like the values, or nothing.
+	weights: Vec<Vec<(u32, f64)>>,
+	/// The positions of all original vertices, if they have bones.
+	positions: Vec<Vec3>,
+	/// What the weights were divided by.
+	weight_tolerance: f64,
 	/// A difference of 1 between values counts as much as this distance.
 	scale: f64,
 }
@@ -136,11 +198,51 @@ impl Labels {
 		&self.values[label as usize * self.width..][..self.width]
 	}
 
-	/// How far the mean of two vertices is from that of two others.
-	fn difference(&self, (a, b, t): (u32, u32, f64), (c, d, s): (u32, u32, f64)) -> f64 {
+	/// How far the mean of two vertices is from that of two others, as a distance.
+	fn difference(&self, origin: Vec3, (a, b, t): (u32, u32, f64), (c, d, s): (u32, u32, f64)) -> f64 {
 		let first = self.values(a).iter().zip(self.values(b)).map(|(a, b)| a + (b - a) * t);
 		let second = self.values(c).iter().zip(self.values(d)).map(|(c, d)| c + (d - c) * s);
-		first.zip(second).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt()
+		let values = first.zip(second).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt();
+		self.distance(values)
+			.max(self.bones(origin, &[(a, 1.0 - t), (b, t), (c, s - 1.0), (d, -s)]))
+	}
+
+	/// What a difference of values counts.
+	fn distance(&self, off: f64) -> f64 {
+		if self.scale == 0.0 && off > NOISE {
+			f64::INFINITY
+		} else {
+			off * self.scale
+		}
+	}
+
+	/// How far bones could move the sum of some vertices, each multiplied by a factor. The
+	/// factors add up to zero, so this is the difference between two places.
+	fn bones(&self, origin: Vec3, vertices: &[(u32, f64)]) -> f64 {
+		if self.weights.is_empty() {
+			return 0.0;
+		}
+		let of = |&(v, factor): &(u32, f64)| {
+			let p = self.positions[v as usize] - origin;
+			self.weights[v as usize]
+				.iter()
+				.map(move |&(bone, w)| (bone, w * factor, p * (w * factor)))
+		};
+		let mut all: Vec<(u32, f64, Vec3)> = vertices.iter().flat_map(of).collect();
+		// This keeps the order of equal bones, so the sums always have the same bits.
+		all.sort_by_key(|b| b.0);
+		let (mut weights, mut products) = (0.0, 0.0);
+		for same in all.chunk_by(|a, b| a.0 == b.0) {
+			let (w, p) = same.iter().fold((0.0, Vec3::default()), |(w, p), b| (w + b.1, p + b.2));
+			weights += w * w;
+			products += p.dot(p);
+		}
+		// The weights are scaled already, which the products must not be.
+		self.distance(weights.sqrt()).max(products.sqrt() * self.weight_tolerance)
+	}
+
+	fn is_empty(&self) -> bool {
+		self.width == 0 && self.weights.is_empty()
 	}
 }
 
@@ -315,16 +417,13 @@ impl Work {
 			let moved = segment_distance(self.at(from), self.at(other), self.at(to));
 			largest = if fan.is_closed { largest.max(moved) } else { largest + moved };
 		}
-		if labels.width > 0 {
+		if !labels.is_empty() {
 			for sector in &sectors {
 				let mut off = self.gaps(from, sector, up, Some(labels))?;
 				if let Some(other) = other {
 					off = off.max(self.border_change(from, sector, other, labels));
 				}
-				if labels.scale == 0.0 && off > NOISE {
-					return None;
-				}
-				largest = largest.max(off * labels.scale);
+				largest = largest.max(off);
 			}
 		}
 		let error = used + largest;
@@ -351,7 +450,7 @@ impl Work {
 	}
 
 	/// The largest difference between the old and the new triangles of a sector, seen
-	/// from above: of their heights, or else of their values.
+	/// from above: of their heights, or else of their values, as a distance.
 	fn gaps(&self, from: u32, sector: &Sector, up: Vec3, labels: Option<&Labels>) -> Option<f64> {
 		let origin = self.at(from);
 		let hint = if up.x.abs() < 0.6 {
@@ -395,7 +494,7 @@ impl Work {
 				if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
 					let gap = match labels {
 						None => (v[2] + t * a[2] - s * w[2]).abs(),
-						Some(l) => l.difference((ring[0].1, ring[i].1, t), (sector.from, ring[j].1, s)),
+						Some(l) => l.difference(origin, (ring[0].1, ring[i].1, t), (sector.from, ring[j].1, s)),
 					};
 					largest = largest.max(gap);
 				}
@@ -414,7 +513,9 @@ impl Work {
 						let [p, q, r] = [ring[0].1, ring[i].1, ring[i + 1].1].map(|v| l.values(v));
 						let own = l.values(sector.from);
 						let off = (0..l.width).map(|k| p[k] + s * (q[k] - p[k]) + t * (r[k] - p[k]) - own[k]);
-						off.map(|d| d * d).sum::<f64>().sqrt()
+						let values = off.map(|d| d * d).sum::<f64>().sqrt();
+						let corners = [(ring[0].1, 1.0 - s - t), (ring[i].1, s), (ring[i + 1].1, t), (sector.from, -1.0)];
+						l.distance(values).max(l.bones(origin, &corners))
 					}
 				};
 				middle = middle.min(gap);
@@ -424,7 +525,7 @@ impl Work {
 	}
 
 	/// How much the values at a vertex on a border differ from those at the closest
-	/// place of the new border.
+	/// place of the new border, as a distance.
 	fn border_change(&self, from: u32, sector: &Sector, other: u32, labels: &Labels) -> f64 {
 		let end = sector.ring[0];
 		let Some(start) = sector.ring.iter().find(|r| r.0 == other) else {
@@ -432,7 +533,7 @@ impl Work {
 		};
 		let (a, along) = (self.at(other), self.at(end.0) - self.at(other));
 		let t = ((self.at(from) - a).dot(along) / along.dot(along)).clamp(0.0, 1.0);
-		labels.difference((start.1, end.1, t), (sector.from, sector.from, 0.0))
+		labels.difference(self.at(from), (start.1, end.1, t), (sector.from, sector.from, 0.0))
 	}
 
 	/// Whether one of the old triangles around a vertex already hits another one.

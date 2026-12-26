@@ -71,7 +71,17 @@ let uvs: Vec<[f64; 2]> = uvs.iter().map(|uv| uv.map(|x| x * 2048.0 / 4.0)).colle
 let reduced = watertight::simplify_open(&mesh, &materials, &uvs, &watertight::SimplifyOptions::new(0.002))?;
 ```
 
-The remaining triangles refer to the original vertices, so their texture coordinates, normals, bones and blend shapes stay valid. Borders, seams and the borders between materials are kept within the tolerance, and seams do not open. Layers of cloth do not start to cross each other, but the check only knows the pose of the mesh. Corners where several seams meet stay, so textures in many small pieces limit how much can go.
+The remaining triangles refer to the original vertices, so their texture coordinates, normals, bones and blend shapes stay valid. Borders, seams and the borders between materials are kept within the tolerance, and seams do not open. Layers of cloth do not start to cross each other, but the check only knows the pose of the mesh.
+
+If bones move the mesh, use `simplify_skinned`. Otherwise, elbows and knees can lose the vertices they need for bending:
+
+```rust,ignore
+// For each vertex, the numbers of its bones and their weights.
+let bones = watertight::Bones { weights: &weights, tolerance: 0.2 };
+let reduced = watertight::simplify_skinned(&mesh, &materials, &uvs, &bones, &watertight::SimplifyOptions::new(0.002))?;
+```
+
+Corners where several seams meet stay, so textures in many small pieces limit how much can go.
 
 ## Texture coordinates, bones and blend shapes
 
