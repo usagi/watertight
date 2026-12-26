@@ -11,9 +11,6 @@ use crate::math::{Vec3, segment_distance};
 use crate::winding::{Field, Triangle, lids};
 use std::collections::BTreeMap;
 
-/// A patch is a sheet if closing it takes more than this part of its own area. A body
-/// with a few holes stays a body, but a sleeve or a skirt is a sheet.
-const OPEN: f64 = 0.1;
 /// Closed patches are sheets as well if their volume is below this part of what a sheet
 /// of their size gets. That holds for tubes that are thinner than sheets become, and for
 /// plates of half that thickness.
@@ -41,8 +38,9 @@ struct Sheets {
 
 impl Shape {
 	/// Sheets vanish if the thickness is zero. Those that cancelled each other out were
-	/// two layers at the same place, or a wall between two solids.
-	pub fn new(mesh: &Mesh, cancelled: &[[u32; 3]], thickness: f64) -> Self {
+	/// two layers at the same place, or a wall between two solids. A patch is a sheet if
+	/// closing it takes more than `opening` times its own area.
+	pub fn new(mesh: &Mesh, cancelled: &[[u32; 3]], thickness: f64, opening: f64) -> Self {
 		if thickness == 0.0 {
 			return Self {
 				solids: Field::for_many_points(mesh.triangles.iter().map(|t| corners(mesh, *t)).collect()),
@@ -51,7 +49,7 @@ impl Shape {
 		}
 		let (mut solids, mut sheets) = (Vec::new(), Vec::new());
 		for patch in patches(mesh) {
-			if is_sheet(&patch, thickness) {
+			if is_sheet(&patch, thickness, opening) {
 				sheets.extend(patch);
 			} else {
 				solids.extend(patch);
@@ -189,7 +187,7 @@ fn patches(mesh: &Mesh) -> Vec<Vec<Triangle>> {
 	patches.into_values().collect()
 }
 
-fn is_sheet(patch: &[Triangle], thickness: f64) -> bool {
+fn is_sheet(patch: &[Triangle], thickness: f64, opening: f64) -> bool {
 	let lids = lids(patch);
 	let doubled = |[a, b, c]: &Triangle| (*b - *a).cross(*c - *a);
 	let area = |triangles: &[Triangle]| triangles.iter().map(|t| doubled(t).length()).sum::<f64>() * 0.5;
@@ -197,7 +195,7 @@ fn is_sheet(patch: &[Triangle], thickness: f64) -> bool {
 	let origin = patch[0][0];
 	let all = patch.iter().chain(&lids);
 	let volume = all.map(|t| (t[0] - origin).dot(doubled(t))).sum::<f64>().abs() / 6.0;
-	area(&lids) > OPEN * own || 2.0 * volume < FLAT * thickness * own
+	area(&lids) > opening * own || 2.0 * volume < FLAT * thickness * own
 }
 
 /// The point of a triangle that is closest to another one.
@@ -359,7 +357,7 @@ mod tests {
 		let is_sheet = |mesh: &Mesh| {
 			let patches = patches(mesh);
 			assert_eq!(patches.len(), 1);
-			is_sheet(&patches[0], 0.1)
+			is_sheet(&patches[0], 0.1, 0.1)
 		};
 		assert!(is_sheet(&tube(5.0, 0)));
 		assert!(is_sheet(&tube(2.0, 1)));
@@ -368,5 +366,8 @@ mod tests {
 		assert!(!is_sheet(&tube(0.06, 2)));
 		assert!(is_sheet(&tube(0.04, 2)));
 		assert!(is_sheet(&tube(0.0, 2)));
+		// Flat parts are sheets, however large openings may be.
+		let flat = [[Vec3::default(), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)]];
+		assert!([0.1, 0.5, 9.0].iter().all(|&opening| super::is_sheet(&flat, 0.1, opening)));
 	}
 }

@@ -72,13 +72,20 @@ pub struct RemeshOptions {
 	/// zero, as by default, they vanish wherever they enclose nothing.
 	///
 	/// Everything within half of this distance of a sheet becomes solid, with round
-	/// borders. Connected triangles are a sheet if closing their openings would take more
-	/// than a tenth of their own area, or if they are closed but much thinner than this.
-	/// So a skirt or a sleeve stays hollow, while smaller holes in a body are filled.
+	/// borders. Connected triangles are a sheet if their openings are larger than
+	/// [`opening`](Self::opening), or if they are closed but much thinner than this.
 	///
 	/// This may be less than the size of the cubes, except for hairs and other parts that
 	/// are thin in two directions. They need at least about that size to stay in one piece.
 	pub thickness: f64,
+	/// How large openings may be to be filled: the area that would close them, as a part of
+	/// that of the connected triangles around them. It only matters if there is a
+	/// [`thickness`](Self::thickness). Without one, everything that can be is filled.
+	///
+	/// With 0.1, as by default, a skirt or a sleeve stays hollow, while smaller holes in a
+	/// body are filled. That suits clothes. With 0.5, a box that lacks one side is filled as
+	/// well, and a flag still gets its thickness. That suits solids for printing.
+	pub opening: f64,
 }
 
 impl RemeshOptions {
@@ -89,6 +96,7 @@ impl RemeshOptions {
 			cell,
 			check_self_intersection: true,
 			thickness: 0.0,
+			opening: 0.1,
 		}
 	}
 }
@@ -115,6 +123,9 @@ pub fn remesh(mesh: &Mesh, options: &RemeshOptions) -> Result<WatertightMesh, Er
 	}
 	if !(options.thickness >= 0.0 && options.thickness.is_finite()) {
 		return Err(Error::InvalidOptions("the thickness must be non-negative and finite"));
+	}
+	if !(options.opening >= 0.0 && options.opening.is_finite()) {
+		return Err(Error::InvalidOptions("the size of openings must be non-negative and finite"));
 	}
 	mesh.validate()?;
 	// Patches that face different ways would cancel each other out.
@@ -211,7 +222,7 @@ impl Lattice {
 		Ok(Self {
 			origin,
 			cell,
-			shape: Shape::new(mesh, cancelled, options.thickness),
+			shape: Shape::new(mesh, cancelled, options.thickness, options.opening),
 			corners: Vec::new(),
 			numbers: Lookup::default(),
 			passages: Lookup::default(),

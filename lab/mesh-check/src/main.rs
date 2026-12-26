@@ -5,7 +5,8 @@
 //!
 //! `TOLERANCE` and `CELL` set the tolerance and the cell size as parts of the size
 //! of the mesh, by default 0.000001 and 0.01.
-//! `THICKNESS` is what sheets get in `remesh`, by default nothing.
+//! `THICKNESS` is what sheets get in `remesh`, by default nothing, and `OPENING` how large
+//! openings may be to be filled then, by default 0.1.
 //! `SIMPLIFY` is the tolerance of `simplify`, by default 0.0001. `OUT=DIRECTORY` saves the results.
 
 use std::fmt::Write as _;
@@ -75,6 +76,7 @@ fn main() {
 		let rebuilt = catch_unwind(|| {
 			let options = RemeshOptions {
 				thickness: size * setting("THICKNESS", 0.0),
+				opening: setting("OPENING", 0.1),
 				..RemeshOptions::new(size * setting("CELL", 0.01))
 			};
 			remesh(&mesh, &options)

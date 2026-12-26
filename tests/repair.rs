@@ -626,6 +626,37 @@ fn folds_and_curves_have_no_gaps() {
 }
 
 #[test]
+fn open_boxes_can_be_filled_next_to_flags() {
+	let mut random = Random(16);
+	// A unit cube that lacks one side, and a flag of 1 by 1 away from it.
+	let mut mesh = cubes(&[[0, 0, 0]]);
+	mesh.triangles.truncate(10);
+	let flag = sheet(3, |_, _| 0.5);
+	let first = mesh.positions.len() as u32;
+	mesh.positions.extend(flag.positions.iter().map(|p| *p + Vec3::new(3.0, 0.0, 0.0)));
+	mesh.triangles.extend(flag.triangles.iter().map(|t| t.map(|v| v + first)));
+	let mesh = turned(&mesh, &mut random);
+	let volume = |opening: f64, thickness: f64| {
+		let options = RemeshOptions {
+			thickness,
+			opening,
+			..RemeshOptions::new(0.05)
+		};
+		let rebuilt = remesh(&mesh, &options).unwrap();
+		assert_sound("box", &rebuilt);
+		rebuilt.report().volume
+	};
+	// Five sides and a flag, or the whole box and a flag, each with a little for the rims.
+	let (hollow, filled) = (volume(0.1, 0.06), volume(0.5, 0.06));
+	assert!((0.34..0.39).contains(&hollow), "{hollow}");
+	assert!((1.05..1.08).contains(&filled), "{filled}");
+	// Without a thickness, there is no flag, and the box is filled in any case.
+	for opening in [0.0, 0.1, 0.5] {
+		assert!((volume(opening, 0.0) - 1.0).abs() < 0.01);
+	}
+}
+
+#[test]
 fn solids_stay_the_same_next_to_sheets() {
 	let options = RemeshOptions {
 		thickness: 0.04,
@@ -685,6 +716,13 @@ fn unusable_sizes_are_refused() {
 	for thickness in [-1.0, f64::NAN, f64::INFINITY] {
 		let options = RemeshOptions {
 			thickness,
+			..RemeshOptions::new(0.1)
+		};
+		assert!(matches!(remesh(&mesh, &options), Err(Error::InvalidOptions(_))));
+	}
+	for opening in [-1.0, f64::NAN, f64::INFINITY] {
+		let options = RemeshOptions {
+			opening,
 			..RemeshOptions::new(0.1)
 		};
 		assert!(matches!(remesh(&mesh, &options), Err(Error::InvalidOptions(_))));
