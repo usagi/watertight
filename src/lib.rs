@@ -5,7 +5,8 @@
 //! neighbouring faces share the very same vertices and no welding is needed.
 //!
 //! [`tessellate`] starts from a B-rep. [`repair`] and [`remesh`] start from triangles.
-//! [`simplify`] reduces the number of triangles of any result.
+//! [`simplify`] reduces the number of triangles of any result. [`locate`] carries texture
+//! coordinates, weights of bones and the like over to it.
 //!
 //! The same crate version, input and options give bit-identical output on every
 //! supported platform. 32-bit x86 without SSE2 is not supported.
@@ -22,6 +23,7 @@ mod error;
 mod face;
 mod freeform;
 mod intersect;
+mod locate;
 mod lookup;
 mod math;
 mod mesh;
@@ -44,6 +46,7 @@ mod winding;
 pub use brep::{Brep, Coedge, Edge, Face};
 pub use curve::{Arc, Curve, NurbsCurve};
 pub use error::{Error, FaceError, GeometryError, TopologyError, Unrepaired};
+pub use locate::{Place, Places, locate};
 pub use math::{Frame, Vec3};
 pub use mesh::{Mesh, MeshReport, WatertightMesh};
 pub use nurbs::NurbsSurface;

@@ -171,6 +171,13 @@ impl Bounds {
 		(0..3).all(|i| self.low[i] <= o.high[i] && o.low[i] <= self.high[i])
 	}
 
+	/// The distance of a point, which is zero inside.
+	fn distance(&self, p: Vec3) -> f64 {
+		let p = [p.x, p.y, p.z];
+		let away = |i: usize| (self.low[i] - p[i]).max(p[i] - self.high[i]).max(0.0);
+		Vec3::new(away(0), away(1), away(2)).length()
+	}
+
 	fn middle(&self, axis: usize) -> f64 {
 		self.low[axis] + self.high[axis]
 	}
@@ -246,6 +253,35 @@ impl Tree {
 				stack[waiting + 1] = (2 * node + 1, start, middle);
 				waiting += 2;
 			}
+		}
+	}
+
+	/// Calls `visit` for items close to a point, until all others are farther away than
+	/// what it last returned. That must not be more than before.
+	pub fn nearest(&self, p: Vec3, mut visit: impl FnMut(u32) -> f64) {
+		let mut limit = f64::INFINITY;
+		let mut stack = vec![(self.nodes[0].distance(p), 0, 0, self.items.len())];
+		while let Some((distance, node, start, end)) = stack.pop() {
+			// Boxes at the same distance count, too. They may have an equal item.
+			if distance > limit {
+				continue;
+			}
+			if self.is_leaf(node) {
+				for (i, b) in &self.items[start..end] {
+					if b.distance(p) <= limit {
+						limit = visit(*i);
+					}
+				}
+				continue;
+			}
+			let middle = start + (end - start) / 2;
+			let mut halves =
+				[(2 * node + 1, start, middle), (2 * node + 2, middle, end)].map(|(n, s, e)| (self.nodes[n].distance(p), n, s, e));
+			// The closer one comes first.
+			if halves[0].0 <= halves[1].0 {
+				halves.reverse();
+			}
+			stack.extend(halves);
 		}
 	}
 

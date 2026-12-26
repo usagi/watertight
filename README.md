@@ -61,6 +61,22 @@ let simpler = watertight::simplify(&rebuilt, &watertight::SimplifyOptions::new(0
 
 No point of either surface is farther from the other one than the tolerance. The result stays closed, keeps its topology, and does not start to touch itself, even where walls are thinner than the tolerance. The remaining vertices keep their exact positions.
 
+## Texture coordinates, bones and blend shapes
+
+`repair`, `remesh` and `simplify` only know about positions. `locate` finds where a new mesh lies on the original, so that everything else can be carried over:
+
+```rust,ignore
+let places = watertight::locate(simpler.mesh(), &original)?;
+// Three corners for each triangle, always on the same side of a seam.
+let place = places.corners[triangle][corner];
+let uv = place.blend(original.triangles[place.triangle as usize].map(|v| uvs[v as usize]));
+// One place for each vertex, for what has no seams.
+let place = places.vertices[vertex];
+let bones = place.blend_bones(original.triangles[place.triangle as usize].map(|v| &bones[v as usize][..]), 4);
+```
+
+Seams are where triangles of the original meet without sharing vertices, as in glTF files. Triangles of the new mesh that lie across a seam stretch the rim of one side, so that is best kept to small ones. Where `remesh` closed a hole, there is no original, and the values are those of the rim.
+
 ## What is guaranteed
 
 - **Closed topology:** every mesh edge is used by exactly two triangles, in opposite directions. Otherwise you get an error, never a partial or silently repaired mesh.

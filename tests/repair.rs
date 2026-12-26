@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use std::f64::consts::PI;
 use watertight::{
-	Changes, Error, Mesh, Options, RemeshOptions, RepairOptions, SimplifyOptions, Unrepaired, Vec3, WatertightMesh, remesh, repair,
+	Changes, Error, Mesh, Options, RemeshOptions, RepairOptions, SimplifyOptions, Unrepaired, Vec3, WatertightMesh, locate, remesh, repair,
 	simplify, tessellate,
 };
 
@@ -817,6 +817,120 @@ fn faces_keep_their_borders() {
 	}
 }
 
+/// A number that grows with the angle around the z axis, from 0 to 1 for a whole turn.
+fn angle(p: Vec3) -> f64 {
+	libm::atan2(p.y, p.x).rem_euclid(2.0 * PI) / (2.0 * PI)
+}
+
+/// A closed tube along z with 64 sides, cut open along a line, and with separate lids.
+/// Also returns texture coordinates: the angle and the height around the tube, and a
+/// place far away from it on the lids.
+fn labelled_can() -> (Mesh, Vec<[f64; 2]>) {
+	let mut mesh = Mesh::default();
+	let mut labels = Vec::new();
+	let turn = |i: u32| f64::from(i) / 64.0 * 2.0 * PI;
+	let circle: Vec<Vec3> = (0..64).map(|i| Vec3::new(libm::cos(turn(i)), libm::sin(turn(i)), 0.0)).collect();
+	let n = circle.len() as u32;
+	for i in 0..=n {
+		let p = circle[(i % n) as usize];
+		for z in [0.0, 1.0, 2.0] {
+			mesh.positions.push(Vec3::new(p.x, p.y, z));
+			labels.push([f64::from(i) / f64::from(n), z]);
+		}
+	}
+	for i in 0..n {
+		for z in 0..2 {
+			let (a, b) = (3 * i + z, 3 * i + 3 + z);
+			mesh.triangles.extend([[a, b, b + 1], [a, b + 1, a + 1]]);
+		}
+	}
+	for z in [0.0, 2.0] {
+		let first = mesh.positions.len() as u32;
+		for p in &circle {
+			mesh.positions.push(Vec3::new(p.x, p.y, z));
+			labels.push([10.0 + p.x, 10.0 + p.y + 5.0 * z]);
+		}
+		for i in 1..n - 1 {
+			let t = if z > 0.0 { [0, i, i + 1] } else { [0, i + 1, i] };
+			mesh.triangles.push(t.map(|v| v + first));
+		}
+	}
+	(mesh, labels)
+}
+
+#[test]
+fn seams_are_never_crossed() {
+	let (can, labels) = labelled_can();
+	let rebuilt = remesh(&can, &RemeshOptions::new(0.09)).unwrap();
+	let simpler = simplify(&rebuilt, &SimplifyOptions::new(1e-3)).unwrap();
+	for (name, mesh) in [("rebuilt", rebuilt.mesh()), ("simpler", simpler.mesh())] {
+		let places = locate(mesh, &can).unwrap();
+		assert_eq!(
+			(places.vertices.len(), places.corners.len()),
+			(mesh.positions.len(), mesh.triangles.len())
+		);
+		let mut both = [0; 2];
+		for (t, places) in mesh.triangles.iter().zip(&places.corners) {
+			let corners = t.map(|v| mesh.positions[v as usize]);
+			let found = places.map(|p| p.blend(can.triangles[p.triangle as usize].map(|v| labels[v as usize])));
+			let is_lid = found[0][0] > 5.0;
+			both[usize::from(is_lid)] += 1;
+			let size = |f: fn(&[f64; 2]) -> f64| {
+				let x = found.map(|l| f(&l));
+				x.iter().fold(f64::NEG_INFINITY, |m, x| m.max(*x)) - x.iter().fold(f64::INFINITY, |m, x| m.min(*x))
+			};
+			let longest = (0..3).map(|i| (corners[i] - corners[(i + 1) % 3]).length()).fold(0.0, f64::max);
+			// An angle of 0.16 of a turn belongs to one unit. Lids are as large as they look.
+			assert!(
+				size(|l| l[0]) <= longest * if is_lid { 1.01 } else { 0.17 } + 0.01,
+				"{name}: {found:?}"
+			);
+			assert!(size(|l| l[1]) <= longest * 1.01, "{name}: {found:?}");
+			// Unless the corner is beyond a seam, its label fits its position.
+			for (p, l) in corners.iter().zip(found) {
+				let expected = if is_lid {
+					[10.0 + p.x, 10.0 + p.y + 5.0 * p.z]
+				} else {
+					[angle(*p), p.z]
+				};
+				let off = (0..2).map(|k| (l[k] - expected[k]).abs()).fold(0.0, f64::max);
+				let is_at_seam = p.y.abs() < longest && p.x > 0.0 || (p.x * p.x + p.y * p.y).sqrt() > 1.0 - longest;
+				assert!(off < 0.02 || is_at_seam || is_lid, "{name}: {p:?} {l:?}");
+			}
+		}
+		assert!(both.iter().all(|&n| n > 10), "{name}: {both:?}");
+	}
+}
+
+#[test]
+fn values_move_with_the_surface() {
+	let mut random = Random(13);
+	for (name, mesh) in meshes(0.01) {
+		let rebuilt = remesh(&mesh, &RemeshOptions::new(0.1)).unwrap();
+		let simpler = simplify(&rebuilt, &SimplifyOptions::new(0.01)).unwrap();
+		let places = locate(simpler.mesh(), &mesh).unwrap();
+		// Positions are values as well, so this is the distance to the original.
+		let at = |v: u32| mesh.positions[v as usize];
+		for (p, place) in simpler.mesh().positions.iter().zip(&places.vertices) {
+			let [x, y, z] = place.blend(mesh.triangles[place.triangle as usize].map(|v| [at(v).x, at(v).y, at(v).z]));
+			let off = (Vec3::new(x, y, z) - *p).length();
+			assert!(off < 0.06, "{name}: {off}");
+		}
+		// The original lies on itself, also if its triangles are in another place.
+		let k = random.below(mesh.triangles.len());
+		let mut moved = mesh.clone();
+		moved.triangles.rotate_left(k);
+		let places = locate(&moved, &mesh).unwrap();
+		for (t, places) in moved.triangles.iter().zip(&places.corners) {
+			for (v, place) in t.iter().zip(places) {
+				let [x, y, z] = place.blend(mesh.triangles[place.triangle as usize].map(|v| [at(v).x, at(v).y, at(v).z]));
+				assert!((Vec3::new(x, y, z) - at(*v)).length() < 1e-9, "{name}");
+			}
+		}
+	}
+	assert!(matches!(locate(&Mesh::default(), &cubes(&[[0, 0, 0]])), Err(Error::InvalidMesh(_))));
+}
+
 #[test]
 fn unusable_tolerances_are_refused() {
 	let mesh = remesh(&cubes(&[[0, 0, 0]]), &RemeshOptions::new(0.3)).unwrap();
@@ -856,6 +970,20 @@ fn fingerprints_match_on_every_platform() {
 		rebuilt.mesh().fingerprint(),
 		simpler.mesh().fingerprint()
 	));
+	// The weights as if they were positions.
+	let (can, _) = labelled_can();
+	let rebuilt = remesh(&can, &RemeshOptions::new(0.09)).unwrap();
+	let found = locate(rebuilt.mesh(), &can).unwrap();
+	let places = Mesh {
+		positions: found
+			.corners
+			.iter()
+			.flatten()
+			.map(|p| Vec3::new(p.weights[0], p.weights[1], p.weights[2]))
+			.collect(),
+		triangles: found.corners.iter().map(|c| c.map(|p| p.triangle)).collect(),
+	};
+	actual.push(format!("can places {:016x}", places.fingerprint()));
 	let expected = include_str!("repair-fingerprints.txt");
 	assert_eq!(actual.join("\n"), expected.trim_end(), "\nactual:\n{}\n", actual.join("\n"));
 }
