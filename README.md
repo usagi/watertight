@@ -61,6 +61,18 @@ let simpler = watertight::simplify(&rebuilt, &watertight::SimplifyOptions::new(0
 
 No point of either surface is farther from the other one than the tolerance. The result stays closed, keeps its topology, and does not start to touch itself, even where walls are thinner than the tolerance. The remaining vertices keep their exact positions.
 
+### Clothes and avatars
+
+`simplify_open` does the same for surfaces that need not be closed, without rebuilding them first:
+
+```rust,ignore
+// A difference of 1 is as much as may be tolerated: here, 4 pixels of a texture with 2048.
+let uvs: Vec<[f64; 2]> = uvs.iter().map(|uv| uv.map(|x| x * 2048.0 / 4.0)).collect();
+let reduced = watertight::simplify_open(&mesh, &materials, &uvs, &watertight::SimplifyOptions::new(0.002))?;
+```
+
+The remaining triangles refer to the original vertices, so their texture coordinates, normals, bones and blend shapes stay valid. Borders, seams and the borders between materials are kept within the tolerance, and seams do not open. Layers of cloth do not start to cross each other, but the check only knows the pose of the mesh. Corners where several seams meet stay, so textures in many small pieces limit how much can go.
+
 ## Texture coordinates, bones and blend shapes
 
 `repair`, `remesh` and `simplify` only know about positions. `locate` finds where a new mesh lies on the original, so that everything else can be carried over:

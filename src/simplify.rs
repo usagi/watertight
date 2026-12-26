@@ -7,10 +7,14 @@
 //! distance between them along that direction bounds the distance of the surfaces.
 //! These bounds are added up for every triangle.
 
+mod open;
+
 use crate::intersect::{Bounds, Tree, collide};
 use crate::{Error, Mesh, Vec3, WatertightMesh, parallel};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
+
+pub use open::{Reduced, simplify_open};
 
 /// Smallest cosine between a triangle and the direction from which it is seen.
 const FACING: f64 = 0.02;
@@ -43,6 +47,14 @@ impl SimplifyOptions {
 	pub fn new(tolerance: f64) -> Self {
 		Self { tolerance }
 	}
+
+	fn validate(self) -> Result<(), Error> {
+		if self.tolerance >= 0.0 && self.tolerance.is_finite() {
+			Ok(())
+		} else {
+			Err(Error::InvalidOptions("the tolerance must be non-negative and finite"))
+		}
+	}
 }
 
 /// Removes triangles that the shape does not need.
@@ -58,26 +70,13 @@ impl SimplifyOptions {
 /// # Errors
 /// Fails if the tolerance is negative or not finite.
 pub fn simplify(mesh: &WatertightMesh, options: &SimplifyOptions) -> Result<WatertightMesh, Error> {
-	if !(options.tolerance >= 0.0 && options.tolerance.is_finite()) {
-		return Err(Error::InvalidOptions("the tolerance must be non-negative and finite"));
-	}
+	options.validate()?;
 	simplify_with(mesh, options.tolerance, parallel::threads() > 1)
 }
 
 fn simplify_with(mesh: &WatertightMesh, tolerance: f64, looks_ahead: bool) -> Result<WatertightMesh, Error> {
-	let mut work = Work::new(mesh, looks_ahead);
-	for part in STAGES {
-		work.tolerance = tolerance * part;
-		work.round();
-	}
-	work.tolerance = tolerance;
-	loop {
-		let before = work.alive;
-		work.round();
-		if (before - work.alive) * PROGRESS <= before {
-			break;
-		}
-	}
+	let mut work = Work::new(mesh.mesh().clone(), mesh.triangle_faces().to_vec(), looks_ahead);
+	work.reduce(tolerance);
 	work.finish()
 }
 
@@ -163,6 +162,8 @@ struct Change {
 	error: f64,
 	/// The space that the new triangles take.
 	bounds: Bounds,
+	/// What the corners that move refer to, for open surfaces only.
+	labels: Vec<(u32, u32)>,
 }
 
 struct Work {
@@ -187,12 +188,12 @@ struct Work {
 	steps: u32,
 	/// Whether to examine steps in advance, which only pays with several threads.
 	looks_ahead: bool,
+	/// Only for open surfaces.
+	labels: Option<open::Labels>,
 }
 
 impl Work {
-	fn new(mesh: &WatertightMesh, looks_ahead: bool) -> Self {
-		let faces = mesh.triangle_faces().to_vec();
-		let mesh = mesh.mesh().clone();
+	fn new(mesh: Mesh, faces: Vec<u32>, looks_ahead: bool) -> Self {
 		let mut fans = vec![Vec::new(); mesh.positions.len()];
 		for (i, t) in mesh.triangles.iter().enumerate() {
 			for &v in t {
@@ -210,8 +211,25 @@ impl Work {
 			changed: vec![0; mesh.positions.len()],
 			steps: 0,
 			looks_ahead,
+			labels: None,
 			mesh,
 			faces,
+		}
+	}
+
+	/// Uses parts of the tolerance one after the other, and then all of it as long as that helps.
+	fn reduce(&mut self, tolerance: f64) {
+		for part in STAGES {
+			self.tolerance = tolerance * part;
+			self.round();
+		}
+		self.tolerance = tolerance;
+		loop {
+			let before = self.alive;
+			self.round();
+			if (before - self.alive) * PROGRESS <= before {
+				break;
+			}
 		}
 	}
 
@@ -230,7 +248,13 @@ impl Work {
 		// The opposite direction of every edge belongs to the neighbour.
 		let steps = steps.flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]);
 		let mut queue = Queue::default();
-		steps.for_each(|(a, b)| queue.push(self.step(a, b)));
+		steps.for_each(|(a, b)| {
+			queue.push(self.step(a, b));
+			// At a border, there may be no neighbour. Steps that come twice are only taken once.
+			if self.labels.is_some() {
+				queue.push(self.step(b, a));
+			}
+		});
 		// Several threads examine the next steps in advance. This only saves time: each
 		// step still waits for its turn, and is examined again if its result may have
 		// changed by then.
@@ -286,6 +310,7 @@ impl Work {
 	/// Makes a change, if there is any, and returns the space it takes.
 	fn take(&mut self, Step { from, to, .. }: Step, change: Result<Change, Refusal>, queue: &mut Queue) -> Option<Bounds> {
 		let change = change.ok()?;
+		self.relabel(from, &change.labels);
 		self.apply(from, &change.ring, change.error);
 		if self.alive < self.planted / 2 {
 			self.plant();
@@ -333,9 +358,14 @@ impl Work {
 
 	/// Whether a vertex can move onto a neighbour.
 	fn examine(&self, from: u32, to: u32) -> Result<Change, Refusal> {
-		let (ring, error) = self.reshape(from, to).ok_or(Refusal::Shape)?;
-		let n = ring.len();
-		let new: Vec<[u32; 3]> = (1..n - 1).map(|i| [to, ring[i], ring[i + 1]]).collect();
+		let (ring, error, new, labels) = if self.labels.is_some() {
+			let found = self.reshape_open(from, to).ok_or(Refusal::Shape)?;
+			(found.ring, found.error, found.triangles, found.labels)
+		} else {
+			let (ring, error) = self.reshape(from, to).ok_or(Refusal::Shape)?;
+			let new = (1..ring.len() - 1).map(|i| [to, ring[i], ring[i + 1]]).collect();
+			(ring, error, new, Vec::new())
+		};
 		// One search for all of them, as they are close together.
 		let bounds: Vec<Bounds> = new.iter().map(|&t| self.bounds(t)).collect();
 		let all = bounds.iter().fold(Bounds::EMPTY, |all, b| all.union(b));
@@ -344,11 +374,16 @@ impl Work {
 			if is_free && bounds.iter().any(|b| b.overlaps(place)) {
 				let other = self.mesh.triangles[i as usize];
 				let hits = |(&t, b): (&[u32; 3], &Bounds)| b.overlaps(place) && collide(&self.mesh, other, t);
-				is_free = other.contains(&from) || !new.iter().zip(&bounds).any(hits);
+				is_free = other.contains(&from) || !new.iter().zip(&bounds).any(hits) || self.already_hits(from, other);
 			}
 		});
 		if is_free {
-			Ok(Change { ring, error, bounds: all })
+			Ok(Change {
+				ring,
+				error,
+				bounds: all,
+				labels,
+			})
 		} else {
 			Err(Refusal::Collision)
 		}
@@ -516,6 +551,14 @@ impl Work {
 				self.fans[to as usize].push(i);
 				self.errors[i as usize] = error;
 				self.tree.replace(self.places[i as usize], &self.bounds(t));
+			}
+		}
+		// If a corner of an open surface goes, no triangle is new, but its neighbour inherits the error.
+		if let [_, other] = *ring {
+			for &i in &self.fans[to as usize] {
+				if self.mesh.triangles[i as usize].contains(&other) {
+					self.errors[i as usize] = self.errors[i as usize].max(error);
+				}
 			}
 		}
 	}

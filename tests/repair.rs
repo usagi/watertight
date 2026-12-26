@@ -6,7 +6,7 @@ use common::*;
 use std::f64::consts::PI;
 use watertight::{
 	Changes, Error, Mesh, Options, RemeshOptions, RepairOptions, SimplifyOptions, Unrepaired, Vec3, WatertightMesh, locate, remesh, repair,
-	simplify, tessellate,
+	simplify, simplify_open, tessellate,
 };
 
 struct Random(u64);
@@ -902,6 +902,155 @@ fn seams_are_never_crossed() {
 	}
 }
 
+/// The mesh with vertices at the same position united, and nothing unused.
+fn welded(mesh: &Mesh) -> Mesh {
+	let mut result = Mesh::default();
+	for t in &mesh.triangles {
+		let t = t.map(|v| {
+			let p = mesh.positions[v as usize];
+			let known = result.positions.iter().position(|&q| q == p);
+			known.unwrap_or_else(|| {
+				result.positions.push(p);
+				result.positions.len() - 1
+			}) as u32
+		});
+		result.triangles.push(t);
+	}
+	result
+}
+
+#[test]
+fn flat_cloth_needs_two_triangles() {
+	let mut random = Random(14);
+	let cloth = sheet(20, |_, _| 0.0);
+	let labels: Vec<[f64; 2]> = cloth.positions.iter().map(|p| [p.x * 100.0, p.y * 70.0 - p.x * 30.0]).collect();
+	let cloth = turned(&cloth, &mut random);
+	let options = SimplifyOptions::new(1e-6);
+	let result = simplify_open(&cloth, &[], &labels, &options).unwrap();
+	assert_eq!((result.triangles.len(), result.faces.len()), (2, 0));
+	assert_eq!(simplify_open(&cloth, &[], &[[]; 0], &options).unwrap().triangles.len(), 2);
+	// A bent picture on flat cloth has to stay, and so do two materials.
+	let bent: Vec<[f64; 2]> = labels.iter().map(|[u, v]| [*u, v + u * u * 0.01]).collect();
+	let count = simplify_open(&cloth, &[], &bent, &options).unwrap().triangles.len();
+	assert!((10..400).contains(&count), "{count}");
+	let faces: Vec<u32> = (0..800).map(|i| if i % 40 < 14 { 5 } else { 9 }).collect();
+	let result = simplify_open(&cloth, &faces, &labels, &options).unwrap();
+	assert_eq!(result.triangles.len(), 6 - 2);
+	assert_eq!(result.faces.iter().filter(|&&f| f == 5).count(), 2);
+	for (faces, labels) in [(&faces[1..], &labels[..]), (&faces[..], &labels[1..])] {
+		assert!(matches!(
+			simplify_open(&cloth, faces, labels, &options),
+			Err(Error::InvalidOptions(_))
+		));
+	}
+}
+
+#[test]
+fn cloth_stays_within_the_tolerance() {
+	let mut random = Random(15);
+	let cloth = turned(&sheet(30, wave), &mut random);
+	let mut last = cloth.triangles.len();
+	for tolerance in [0.0, 1e-3, 1e-2, 4e-2] {
+		let result = simplify_open(&cloth, &[], &[[]; 0], &SimplifyOptions::new(tolerance)).unwrap();
+		let simpler = Mesh {
+			positions: cloth.positions.clone(),
+			triangles: result.triangles,
+		};
+		let r = simpler.check();
+		assert_eq!((r.non_manifold_edges, r.misoriented_edges, r.euler_characteristic()), (0, 0, 1));
+		assert_eq!(simpler.self_intersections(1), Vec::<[u32; 2]>::new());
+		assert!(r.triangles <= last);
+		last = r.triangles;
+		let allowed = tolerance + 1e-9;
+		let off = distance(&cloth, &simpler, allowed).max(distance(&simpler, &cloth, allowed));
+		assert!(off <= allowed, "{tolerance}: {off}");
+	}
+	assert!(last * 10 < cloth.triangles.len(), "{last}");
+}
+
+#[test]
+fn seams_stay_closed_and_pictures_in_place() {
+	let (can, labels) = labelled_can();
+	// Finer, so that there is something to remove.
+	let (mut fine, mut values) = (can.clone(), labels.clone());
+	fine.triangles.clear();
+	for t in &can.triangles {
+		let mut middle = |a: u32, b: u32| {
+			let (p, q) = (can.positions[a as usize], can.positions[b as usize]);
+			fine.positions.push((p + q) * 0.5);
+			let (l, m) = (labels[a as usize], labels[b as usize]);
+			values.push([(l[0] + m[0]) * 0.5, (l[1] + m[1]) * 0.5]);
+			fine.positions.len() as u32 - 1
+		};
+		// The smaller number first, so both sides get the same bits.
+		let [d, e, f] = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].map(|(a, b)| middle(a.min(b), a.max(b)));
+		fine.triangles.extend([[t[0], d, f], [d, t[1], e], [f, e, t[2]], [d, e, f]]);
+	}
+	// Vertices with equal positions and labels are the same one.
+	let same: Vec<u32> = (0..fine.positions.len())
+		.map(|i| {
+			(0..=i)
+				.find(|&j| fine.positions[j] == fine.positions[i] && values[j].map(f64::to_bits) == values[i].map(f64::to_bits))
+				.unwrap() as u32
+		})
+		.collect();
+	fine.triangles.iter_mut().flatten().for_each(|v| *v = same[*v as usize]);
+	assert!(welded(&fine).check().is_watertight());
+	// A value may be off by 0.02.
+	let scaled: Vec<[f64; 2]> = values.iter().map(|l| l.map(|x| x * 50.0)).collect();
+	let result = simplify_open(&fine, &[], &scaled, &SimplifyOptions::new(0.01)).unwrap();
+	assert!(result.triangles.len() * 6 < fine.triangles.len(), "{}", result.triangles.len());
+	let simpler = Mesh {
+		positions: fine.positions.clone(),
+		triangles: result.triangles,
+	};
+	let r = welded(&simpler).check();
+	assert!(r.is_watertight() && r.euler_characteristic() == 2, "{r:?}");
+	for t in &simpler.triangles {
+		let (corners, found) = (t.map(|v| simpler.positions[v as usize]), t.map(|v| values[v as usize]));
+		let is_lid = found[0][0] > 5.0;
+		assert!(found.iter().all(|l| (l[0] > 5.0) == is_lid));
+		for (u, v) in [(0.33, 0.33), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)] {
+			let mix = |x: [f64; 3]| x[0] * (1.0 - u - v) + x[1] * u + x[2] * v;
+			let p = [mix(corners.map(|p| p.x)), mix(corners.map(|p| p.y)), mix(corners.map(|p| p.z))];
+			let l = [mix(found.map(|l| l[0])), mix(found.map(|l| l[1]))];
+			let expected = if is_lid {
+				[10.0 + p[0], 10.0 + p[1] + 5.0 * p[2]]
+			} else {
+				[angle(Vec3::new(p[0], p[1], p[2])), p[2]]
+			};
+			// The angle starts again at the seam.
+			let turn = (l[0] - expected[0]).abs();
+			let off = turn.min((1.0 - turn).abs()).max((l[1] - expected[1]).abs());
+			assert!(off < 0.025, "{p:?}: {l:?} instead of {expected:?}");
+		}
+	}
+}
+
+#[test]
+fn layers_do_not_start_to_cross() {
+	// Two layers of cloth, closer to each other than the tolerance.
+	let mut both = sheet(24, wave);
+	let upper = sheet(24, |x, y| wave(x, y) + 0.004);
+	let first = both.positions.len() as u32;
+	both.positions.extend(upper.positions);
+	both.triangles.extend(upper.triangles.iter().map(|t| t.map(|v| v + first)));
+	let reduce = |mesh: &Mesh| Mesh {
+		positions: mesh.positions.clone(),
+		triangles: simplify_open(mesh, &[], &[[]; 0], &SimplifyOptions::new(0.02)).unwrap().triangles,
+	};
+	let simpler = reduce(&both);
+	assert!(simpler.triangles.len() * 4 < both.triangles.len(), "{}", simpler.triangles.len());
+	assert_eq!(simpler.self_intersections(1), Vec::<[u32; 2]>::new());
+	// What crosses already is no obstacle.
+	let mut crossing = sheet(24, |_, _| 0.0);
+	let other = sheet(24, |x, _| x - 0.5);
+	crossing.positions.extend(other.positions);
+	crossing.triangles.extend(other.triangles.iter().map(|t| t.map(|v| v + first)));
+	let count = reduce(&crossing).triangles.len();
+	assert!(count * 20 < crossing.triangles.len(), "{count}");
+}
+
 #[test]
 fn values_move_with_the_surface() {
 	let mut random = Random(13);
@@ -984,6 +1133,13 @@ fn fingerprints_match_on_every_platform() {
 		triangles: found.corners.iter().map(|c| c.map(|p| p.triangle)).collect(),
 	};
 	actual.push(format!("can places {:016x}", places.fingerprint()));
+	let cloth = turned(&sheet(30, wave), &mut random);
+	let labels: Vec<[f64; 2]> = cloth.positions.iter().map(|p| [p.x * 30.0, p.y * p.y * 30.0]).collect();
+	let simpler = Mesh {
+		triangles: simplify_open(&cloth, &[], &labels, &SimplifyOptions::new(0.01)).unwrap().triangles,
+		positions: cloth.positions,
+	};
+	actual.push(format!("cloth open {:016x}", simpler.fingerprint()));
 	let expected = include_str!("repair-fingerprints.txt");
 	assert_eq!(actual.join("\n"), expected.trim_end(), "\nactual:\n{}\n", actual.join("\n"));
 }
